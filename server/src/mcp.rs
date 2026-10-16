@@ -66,6 +66,7 @@ impl HealthMcpServer {
         let field = match kind {
             RecordKind::Sleep => "sleep.interval.civil_end_time",
             RecordKind::Exercise => "exercise.interval.civil_start_time",
+            RecordKind::DailyOxygenSaturation => "daily_oxygen_saturation.date",
             RecordKind::HeartRate => unreachable!("heart rate uses physical timestamps"),
         };
         let filter = format!("{field} >= \"{start}\" AND {field} < \"{end}\"");
@@ -143,6 +144,19 @@ impl HealthMcpServer {
         Parameters(params): Parameters<RecordParams>,
     ) -> std::result::Result<String, String> {
         self.dated_records(RecordKind::Exercise, params).await
+    }
+
+    #[tool(
+        name = "daily_spo2",
+        description = "Daily blood oxygen saturation (SpO2, percent) by inclusive local date, usually computed over sleep. lower/upper_bound_percent are the API's documented confidence bounds, not the lowest or highest reading. Days without a record are absent. Up to 25 source records; follow next_page_token with the same dates; do not average records from different sources."
+    )]
+    #[tracing::instrument(skip(self, params), fields(tool = "daily_spo2"))]
+    async fn daily_spo2(
+        &self,
+        Parameters(params): Parameters<RecordParams>,
+    ) -> std::result::Result<String, String> {
+        self.dated_records(RecordKind::DailyOxygenSaturation, params)
+            .await
     }
 
     #[tool(
@@ -258,6 +272,7 @@ mod tests {
             [
                 "daily",
                 "daily_activity",
+                "daily_spo2",
                 "exercise",
                 "heart_rate",
                 "sleep",
@@ -290,6 +305,10 @@ mod tests {
             (
                 "daily_activity",
                 json!({"start_date":"2026-01-01","end_date":"2026-10-01"}),
+            ),
+            (
+                "daily_spo2",
+                json!({"start_date":"2026-10-01","end_date":"2999-01-01"}),
             ),
             (
                 "heart_rate",

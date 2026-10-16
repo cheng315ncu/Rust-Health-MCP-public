@@ -130,6 +130,47 @@ struct HeartRate {
     beats_per_minute: Option<i64>,
 }
 
+/// Bounds are passed through as named by the API, which documents them as a
+/// confidence interval; they are not presented as sample minimum or maximum.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DailyOxygenSaturation {
+    date: CivilDate,
+    average_percentage: Option<f64>,
+    lower_bound_percentage: Option<f64>,
+    upper_bound_percentage: Option<f64>,
+    standard_deviation_percentage: Option<f64>,
+}
+
+impl DailyOxygenSaturation {
+    fn project(self) -> Result<Value> {
+        let date = NaiveDate::from_ymd_opt(self.date.year, self.date.month, self.date.day)
+            .context("invalid civil date")?;
+        let percent = |value: Option<f64>| {
+            value.map_or(Ok(None), |v| {
+                if v.is_finite() && (0.0..=100.0).contains(&v) {
+                    Ok(Some(v))
+                } else {
+                    Err(anyhow::anyhow!("invalid percentage"))
+                }
+            })
+        };
+        let average = percent(self.average_percentage)?
+            .filter(|v| *v > 0.0)
+            .context("missing average SpO2")?;
+        let (lower, upper) = (
+            percent(self.lower_bound_percentage)?,
+            percent(self.upper_bound_percentage)?,
+        );
+        if lower.is_some_and(|l| l > average) || upper.is_some_and(|u| u < average) {
+            bail!("SpO2 bounds do not contain the average");
+        }
+        Ok(json!({"date":date, "average_percent":average,
+            "lower_bound_percent":lower, "upper_bound_percent":upper,
+            "standard_deviation_percent":percent(self.standard_deviation_percentage)?}))
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all(deserialize = "camelCase"))]
 struct SampleTime {
@@ -211,6 +252,9 @@ fn parse_records_inner(bytes: &[u8], kind: RecordKind) -> Result<Value> {
                     bail!("missing or invalid heart rate");
                 }
                 serde_json::to_value(heart_rate)?
+            }
+            RecordKind::DailyOxygenSaturation => {
+                serde_json::from_value::<DailyOxygenSaturation>(payload)?.project()?
             }
         };
         records.push(record);
@@ -372,11 +416,61 @@ mod tests {
     }
 
     #[test]
+    fn daily_spo2_projects_percentages_and_rejects_impossible_values() {
+        let payload = json!({"date":{"year":2026,"month":10,"day":14}, "averagePercentage":96,
+            "lowerBoundPercentage":88, "upperBoundPercentage":98, "standardDeviationPercentage":0.7});
+        let output = parse_records(
+            &page("dailyOxygenSaturation", payload.clone()),
+            RecordKind::DailyOxygenSaturation,
+        )
+        .unwrap();
+        let record = &output["records"][0];
+        assert_eq!(record["date"], "2026-10-14");
+        assert_eq!(record["average_percent"], 96.0);
+        assert_eq!(record["lower_bound_percent"], 88.0);
+        assert_eq!(record["standard_deviation_percent"], 0.7);
+        assert_eq!(output["has_more"], true);
+        assert!(!output.to_string().contains("PRIVATE"));
+        let mut sparse = payload.clone();
+        for field in ["lowerBoundPercentage", "standardDeviationPercentage"] {
+            sparse.as_object_mut().unwrap().remove(field);
+        }
+        let output = parse_records(
+            &page("dailyOxygenSaturation", sparse),
+            RecordKind::DailyOxygenSaturation,
+        )
+        .unwrap();
+        assert!(output["records"][0]["lower_bound_percent"].is_null());
+        assert!(output["records"][0]["standard_deviation_percent"].is_null());
+        for (field, value) in [
+            ("averagePercentage", json!(null)),
+            ("averagePercentage", json!(0)),
+            ("averagePercentage", json!(101)),
+            ("averagePercentage", json!("PRIVATE_SECRET")),
+            ("lowerBoundPercentage", json!(97)),
+            ("upperBoundPercentage", json!(-1)),
+            ("date", json!({"year":2026,"month":2,"day":30})),
+        ] {
+            let mut invalid = payload.clone();
+            invalid[field] = value;
+            assert_eq!(
+                parse_records(
+                    &page("dailyOxygenSaturation", invalid),
+                    RecordKind::DailyOxygenSaturation
+                ),
+                Err(ApiError::InvalidResponse),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
     fn empty_pages_are_complete_and_wrong_record_shapes_are_errors() {
         for kind in [
             RecordKind::Sleep,
             RecordKind::Exercise,
             RecordKind::HeartRate,
+            RecordKind::DailyOxygenSaturation,
         ] {
             let empty = parse_records(br#"{"nextPageToken":""}"#, kind).unwrap();
             assert_eq!(empty["records"], json!([]));

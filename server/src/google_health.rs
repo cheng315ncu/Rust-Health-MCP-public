@@ -19,11 +19,17 @@ pub(crate) const METRICS_SCOPE: &str =
     "https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly";
 /// Requested together so one consent covers steps, sleep and daily heart metrics.
 pub(crate) const SCOPES: [&str; 3] = [ACTIVITY_SCOPE, SLEEP_SCOPE, METRICS_SCOPE];
-/// Probed for availability only; parsers follow once a real response is seen.
-pub(crate) const PROBE_TYPES: [&str; 3] = [
+/// Probed for availability; a parser follows once a real response is seen.
+/// As of 2026-10-16 only `sleep` and `daily-oxygen-saturation` had points.
+pub(crate) const PROBE_TYPES: [&str; 8] = [
     "sleep",
     "daily-resting-heart-rate",
     "daily-heart-rate-variability",
+    "heart-rate-variability",
+    "daily-oxygen-saturation",
+    "oxygen-saturation",
+    "daily-respiratory-rate",
+    "respiratory-rate-sleep-summary",
 ];
 pub(crate) const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub(crate) const REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
@@ -81,6 +87,7 @@ pub(crate) enum RecordKind {
     Sleep,
     Exercise,
     HeartRate,
+    DailyOxygenSaturation,
 }
 
 impl RecordKind {
@@ -89,6 +96,7 @@ impl RecordKind {
             Self::Sleep => "sleep",
             Self::Exercise => "exercise",
             Self::HeartRate => "heart-rate",
+            Self::DailyOxygenSaturation => "daily-oxygen-saturation",
         }
     }
 
@@ -97,6 +105,7 @@ impl RecordKind {
             Self::Sleep => "sleep",
             Self::Exercise => "exercise",
             Self::HeartRate => "heartRate",
+            Self::DailyOxygenSaturation => "dailyOxygenSaturation",
         }
     }
 
@@ -104,7 +113,7 @@ impl RecordKind {
         match self {
             Self::Sleep => SLEEP_SCOPE,
             Self::Exercise => ACTIVITY_SCOPE,
-            Self::HeartRate => METRICS_SCOPE,
+            Self::HeartRate | Self::DailyOxygenSaturation => METRICS_SCOPE,
         }
     }
 }
