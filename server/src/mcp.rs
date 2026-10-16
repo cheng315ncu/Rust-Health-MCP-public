@@ -1,0 +1,156 @@
+use std::{future::Future, sync::Arc};
+
+use anyhow::{Context, Result};
+use chrono::NaiveDate;
+use rmcp::{
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    schemars, tool, tool_handler, tool_router, ServerHandler,
+};
+use serde::Deserialize;
+use tokio::sync::Mutex;
+
+use crate::google_auth;
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DailyParams {
+    /// Inclusive start date in YYYY-MM-DD format.
+    start_date: String,
+    /// Inclusive end date in YYYY-MM-DD format; at most today, at most 92 days.
+    end_date: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct HealthMcpServer {
+    /// The credential store takes an exclusive OS lock; serialize calls in-process
+    /// so two concurrent tool calls wait instead of failing.
+    credentials: Arc<Mutex<()>>,
+    tool_router: ToolRouter<Self>,
+}
+
+impl HealthMcpServer {
+    fn new() -> Self {
+        Self {
+            credentials: Arc::new(Mutex::new(())),
+            tool_router: Self::tool_router(),
+        }
+    }
+}
+
+#[tool_router(router = tool_router)]
+impl HealthMcpServer {
+    #[tool(
+        name = "daily",
+        description = "Daily step totals from the wearable (Google Health, all sources) for an inclusive date range. steps is null when nothing was recorded; complete is false for today."
+    )]
+    #[tracing::instrument(skip(self, params), fields(tool = "daily"))]
+    async fn daily(
+        &self,
+        Parameters(params): Parameters<DailyParams>,
+    ) -> std::result::Result<String, String> {
+        let start = parse_date(&params.start_date)?;
+        let last = parse_date(&params.end_date)?;
+        let _guard = self.credentials.lock().await;
+        google_auth::daily_steps(start, last)
+            .await
+            .map(|output| output.to_string())
+            .map_err(display_error)
+    }
+
+    #[tool(
+        name = "status",
+        description = "Cached Google Health connection state; no health values and no network access."
+    )]
+    #[tracing::instrument(skip(self), fields(tool = "status"))]
+    async fn status(&self) -> std::result::Result<String, String> {
+        let _guard = self.credentials.lock().await;
+        google_auth::cached_status()
+            .map(|output| output.to_string())
+            .map_err(display_error)
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for HealthMcpServer {}
+
+pub(crate) async fn serve(
+    listener: tokio::net::TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    use rmcp::transport::streamable_http_server::{
+        session::local::LocalSessionManager, StreamableHttpService,
+    };
+
+    let server = HealthMcpServer::new();
+    let service = StreamableHttpService::new(
+        move || Ok(server.clone()),
+        LocalSessionManager::default().into(),
+        Default::default(),
+    );
+    let router = axum::Router::new().nest_service("/mcp", service);
+
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown)
+        .await
+        .context("health-mcp server failed")?;
+    Ok(())
+}
+
+fn parse_date(value: &str) -> std::result::Result<NaiveDate, String> {
+    NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .map_err(|_| format!("expected YYYY-MM-DD, got {value:?}"))
+}
+
+fn display_error(error: anyhow::Error) -> String {
+    format!("{error:#}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmcp::{
+        model::{CallToolRequestParams, ClientInfo},
+        transport::StreamableHttpClientTransport,
+        ServiceExt,
+    };
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn serves_daily_and_status_and_rejects_bad_dates() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let url = format!("http://{}/mcp", listener.local_addr()?);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(serve(listener, async {
+            let _ = shutdown_rx.await;
+        }));
+        let client = ClientInfo::default()
+            .serve(StreamableHttpClientTransport::from_uri(url))
+            .await?;
+
+        let mut names: Vec<_> = client
+            .list_all_tools()
+            .await?
+            .into_iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["daily", "status"]);
+
+        // Rejected before any credential or network access.
+        let result = client
+            .call_tool(
+                CallToolRequestParams::new("daily").with_arguments(
+                    json!({"start_date": "2026/10/01", "end_date": "2026-10-02"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            )
+            .await?;
+        assert_eq!(result.is_error, Some(true));
+
+        client.cancel().await?;
+        let _ = shutdown_tx.send(());
+        server.await??;
+        Ok(())
+    }
+}

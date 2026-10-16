@@ -1,0 +1,1490 @@
+//! Human-owned Google OAuth credentials and live Google Health reads. Nothing
+//! but tokens and the private probe report is stored.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use anyhow::{bail, Context, Result};
+use axum::{
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::get,
+    Router,
+};
+use chrono::{Local, NaiveDate, Utc};
+use clap::Subcommand;
+use oauth2::{
+    basic::BasicClient, AuthUrl, ClientId, CsrfToken, PkceCodeChallenge, PkceCodeVerifier,
+    RedirectUrl, Scope,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::oneshot;
+
+use crate::google_health::{
+    ApiError, DaySteps, GoogleHttp, SourceFamily, ACTIVITY_SCOPE, PROBE_TYPES, SCOPES,
+};
+
+const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+const MAX_CREDENTIAL_BYTES: u64 = 64 * 1024;
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum GoogleCommand {
+    /// Authorize activity read access in a system browser. No DB, Turso or MCP.
+    Auth {
+        /// Downloaded Google Desktop client JSON (path only; never pass a secret).
+        #[arg(long)]
+        client: PathBuf,
+        /// Print the authorization link instead of launching the system browser.
+        #[arg(long)]
+        no_browser: bool,
+        /// Maximum time for the browser callback.
+        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=600))]
+        timeout_secs: u64,
+        /// Request consent again only when a new refresh token is needed.
+        #[arg(long)]
+        reconsent: bool,
+    },
+    /// Show sanitized cached state; --online also verifies identity.
+    Status {
+        #[arg(long)]
+        online: bool,
+    },
+    /// Check seven completed local-calendar days; private values stay in a 0600 report.
+    Probe {
+        #[arg(long, value_enum, default_value_t = SourceFamily::AllSources)]
+        source_family: SourceFamily,
+        /// Compare the three supported source families, without summing them.
+        #[arg(long)]
+        compare_sources: bool,
+    },
+    /// Disable local access and revoke the Google token. Does not delete health caches.
+    Disconnect,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ClientConfig {
+    client_id: String,
+    #[serde(default)]
+    client_secret: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DownloadedClient {
+    installed: ClientConfig,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredToken {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_at: i64,
+    scopes: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    token_type: String,
+    expires_in: u64,
+    refresh_token: Option<String>,
+    scope: Option<String>,
+}
+
+impl TokenResponse {
+    fn into_stored(self, previous: Option<&StoredToken>) -> Result<StoredToken> {
+        if self.access_token.is_empty()
+            || !self.token_type.eq_ignore_ascii_case("bearer")
+            || self.expires_in == 0
+            || self.refresh_token.as_ref().is_some_and(String::is_empty)
+        {
+            bail!(ApiError::InvalidResponse);
+        }
+        let lifetime = i64::try_from(self.expires_in).map_err(|_| ApiError::InvalidResponse)?;
+        let expires_at = Utc::now()
+            .timestamp()
+            .checked_add(lifetime)
+            .context(ApiError::InvalidResponse)?;
+        // RFC 6749 allows refresh to omit scope when it is unchanged. Initial
+        // exchange never infers granted scopes from what we requested.
+        let scopes = match self.scope {
+            Some(scope) => scope.split_whitespace().map(str::to_owned).collect(),
+            None => previous.map(|p| p.scopes.clone()).unwrap_or_default(),
+        };
+        let refresh_token = self
+            .refresh_token
+            .or_else(|| previous.and_then(|p| p.refresh_token.clone()));
+        Ok(StoredToken {
+            access_token: self.access_token,
+            refresh_token,
+            expires_at,
+            scopes,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ConnectionState {
+    Unverified,
+    Connected,
+    AccountNotLinked,
+    NeedsAuthorization,
+    Disconnected,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Credentials {
+    client: ClientConfig,
+    token: Option<StoredToken>,
+    state: ConnectionState,
+    health_user_id: Option<String>,
+    verified_at: Option<i64>,
+}
+
+/// OS lock covers refresh, auth, report writes and disconnect across processes.
+/// Future serve ingestion must use this same owner, not a second token writer.
+struct CredentialStore {
+    directory: PathBuf,
+    _lock: File,
+}
+
+fn private_open(path: &Path, create: bool) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(create).create(create);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        let file = options
+            .open(path)
+            .context("cannot open protected Google state file")?;
+        let metadata = file.metadata()?;
+        // SAFETY: geteuid has no arguments or memory preconditions.
+        let owner = unsafe { libc::geteuid() };
+        if !metadata.is_file() || metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
+            bail!("Google state files must be owned by you, regular, and mode 0600");
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    bail!("protected Google credential storage currently requires a Unix platform")
+}
+
+impl CredentialStore {
+    fn open(directory: PathBuf) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder
+                .create(&directory)
+                .context("cannot create Google state directory")?;
+            let meta = fs::symlink_metadata(&directory)?;
+            // SAFETY: geteuid has no arguments or memory preconditions.
+            let owner = unsafe { libc::geteuid() };
+            if !meta.is_dir() || meta.uid() != owner || meta.mode() & 0o077 != 0 {
+                bail!("Google state directory must be owned by you, not a symlink, and mode 0700");
+            }
+        }
+        let directory = directory
+            .canonicalize()
+            .context("cannot resolve Google state directory")?;
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize()?;
+        if directory.starts_with(checkout) {
+            bail!("Google credentials and reports must be outside this repository");
+        }
+        let lock = private_open(&directory.join("credentials.lock"), true)?;
+        lock.try_lock()
+            .context("another Google command owns credentials; wait for it to finish")?;
+        Ok(Self {
+            directory,
+            _lock: lock,
+        })
+    }
+
+    fn load(&self) -> Result<Option<Credentials>> {
+        let path = self.directory.join("credentials.json");
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let file = private_open(&path, false)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_CREDENTIAL_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_CREDENTIAL_BYTES {
+            bail!("Google state file is too large");
+        }
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| anyhow::anyhow!("invalid Google state file; reconnect using google auth"))
+    }
+
+    fn save(&self, credentials: &Credentials) -> Result<()> {
+        self.write_json("credentials.json", credentials)
+    }
+
+    fn write_json(&self, name: &str, value: &impl Serialize) -> Result<()> {
+        let bytes =
+            serde_json::to_vec_pretty(value).context("cannot serialize protected Google state")?;
+        if name == "credentials.json" && bytes.len() as u64 > MAX_CREDENTIAL_BYTES {
+            bail!("Google state file is too large");
+        }
+        let temporary = self
+            .directory
+            .join(format!(".{name}.{}.tmp", std::process::id()));
+        let target = self.directory.join(name);
+        let result = (|| {
+            // An OS lock owns this directory. O_NOFOLLOW also rejects stale symlinks.
+            let mut file = private_open(&temporary, true)?;
+            file.set_len(0)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            fs::rename(&temporary, &target).context("cannot replace protected Google state")?;
+            File::open(&self.directory)?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
+    }
+}
+
+struct GoogleSession {
+    store: CredentialStore,
+    http: GoogleHttp,
+    credentials: Credentials,
+}
+
+impl GoogleSession {
+    async fn refresh(&mut self) -> Result<()> {
+        if matches!(
+            self.credentials.state,
+            ConnectionState::Disconnected | ConnectionState::NeedsAuthorization
+        ) {
+            bail!("Google access is disabled; reconnect using google auth");
+        }
+        let token = self
+            .credentials
+            .token
+            .as_ref()
+            .context("no Google token; run google auth")?;
+        let Some(refresh) = token.refresh_token.as_deref() else {
+            self.credentials.state = ConnectionState::NeedsAuthorization;
+            self.store.save(&self.credentials)?;
+            bail!("no refresh token; run google auth --reconsent");
+        };
+        let mut form = vec![
+            ("grant_type", "refresh_token"),
+            ("client_id", self.credentials.client.client_id.as_str()),
+            ("refresh_token", refresh),
+        ];
+        if let Some(secret) = self.credentials.client.client_secret.as_deref() {
+            form.push(("client_secret", secret));
+        }
+        let response = self.http.post_form(&self.http.token_url, &form).await;
+        match response {
+            Ok(bytes) => {
+                let response: TokenResponse = GoogleHttp::decode(&bytes)?;
+                self.credentials.token =
+                    Some(response.into_stored(self.credentials.token.as_ref())?);
+                self.store.save(&self.credentials)?;
+                Ok(())
+            }
+            Err(ApiError::InvalidGrant | ApiError::Unauthorized) => {
+                self.credentials.state = ConnectionState::NeedsAuthorization;
+                self.credentials.health_user_id = None;
+                self.store.save(&self.credentials)?;
+                bail!(ApiError::InvalidGrant)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn ensure_token(&mut self) -> Result<()> {
+        if matches!(
+            self.credentials.state,
+            ConnectionState::Disconnected | ConnectionState::NeedsAuthorization
+        ) {
+            bail!("Google access is disabled; reconnect using google auth");
+        }
+        if self
+            .credentials
+            .token
+            .as_ref()
+            .context("no Google token; run google auth")?
+            .expires_at
+            <= Utc::now().timestamp() + 30
+        {
+            self.refresh().await?;
+        }
+        Ok(())
+    }
+
+    fn access_token(&self) -> Result<&str> {
+        self.credentials
+            .token
+            .as_ref()
+            .map(|t| t.access_token.as_str())
+            .context("no Google token")
+    }
+
+    async fn verify_identity(&mut self) -> Result<()> {
+        self.ensure_token().await?;
+        let mut result = self.http.identity(self.access_token()?).await;
+        if result == Err(ApiError::Unauthorized) {
+            self.refresh().await?;
+            result = self.http.identity(self.access_token()?).await;
+        }
+        match result {
+            Ok(id) => {
+                // Do not quietly attach credentials for another account to cached identity.
+                if self
+                    .credentials
+                    .health_user_id
+                    .as_ref()
+                    .is_some_and(|previous| previous != &id)
+                {
+                    bail!("Google account changed; reconnect explicitly before reading data");
+                }
+                self.credentials.health_user_id = Some(id);
+                self.credentials.state = ConnectionState::Connected;
+                self.credentials.verified_at = Some(Utc::now().timestamp());
+                self.store.save(&self.credentials)
+            }
+            Err(error) => {
+                self.credentials.state = match error {
+                    ApiError::AccountNotLinked => ConnectionState::AccountNotLinked,
+                    ApiError::Unauthorized => ConnectionState::NeedsAuthorization,
+                    _ => ConnectionState::Unverified,
+                };
+                self.credentials.verified_at = None;
+                self.store.save(&self.credentials)?;
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Reads daily steps; a 401 refreshes once, a second 401 disables access.
+    async fn steps(
+        &mut self,
+        start: NaiveDate,
+        end: NaiveDate,
+        family: SourceFamily,
+    ) -> Result<Vec<DaySteps>> {
+        let mut result = self
+            .http
+            .steps(self.access_token()?, start, end, family)
+            .await;
+        if matches!(result, Err(ApiError::Unauthorized)) {
+            self.refresh().await?;
+            if !self
+                .credentials
+                .token
+                .as_ref()
+                .is_some_and(|t| t.scopes.iter().any(|s| s == ACTIVITY_SCOPE))
+            {
+                bail!(
+                    "activity scope is no longer granted; reconnect using google auth --reconsent"
+                );
+            }
+            result = self
+                .http
+                .steps(self.access_token()?, start, end, family)
+                .await;
+        }
+        if matches!(result, Err(ApiError::Unauthorized)) {
+            self.credentials.state = ConnectionState::NeedsAuthorization;
+            self.credentials.verified_at = None;
+            self.store.save(&self.credentials)?;
+        }
+        Ok(result?)
+    }
+
+    async fn probe(&mut self, family: SourceFamily, compare: bool) -> Result<Value> {
+        self.verify_identity().await?;
+        if !self
+            .credentials
+            .token
+            .as_ref()
+            .is_some_and(|token| token.scopes.iter().any(|s| s == ACTIVITY_SCOPE))
+        {
+            bail!("activity scope was not granted; reconnect using google auth --reconsent");
+        }
+        let end = Local::now().date_naive();
+        let start = end
+            .checked_sub_signed(chrono::Duration::days(7))
+            .context("invalid probe dates")?;
+        let families = if compare {
+            vec![
+                SourceFamily::AllSources,
+                SourceFamily::GoogleSources,
+                SourceFamily::GoogleWearables,
+            ]
+        } else {
+            vec![family]
+        };
+        let mut reports = Vec::new();
+        let mut summaries = Vec::new();
+        for family in families {
+            let rows = self.steps(start, end, family).await?;
+            let observed = rows.iter().filter(|d| d.steps.is_some()).count();
+            let zeros = rows.iter().filter(|d| d.steps == Some(0)).count();
+            summaries.push(json!({"source_family":family.name(),"observed_days":observed,"true_zero_days":zeros,"unknown_days":7-observed}));
+            reports.push(json!({"source_family":family.name(),"days":rows}));
+        }
+        let any_data = summaries
+            .iter()
+            .any(|s| s["observed_days"].as_u64().unwrap_or(0) > 0);
+        // Other types: newest points only, so their wire shape can be checked
+        // before any parser exists. Raw bodies stay in the private report.
+        let mut types = Vec::new();
+        let mut raw_types = Vec::new();
+        for data_type in PROBE_TYPES {
+            match self
+                .http
+                .recent_points(self.access_token()?, data_type)
+                .await
+            {
+                Ok(body) => {
+                    let points = body["dataPoints"].as_array().map_or(0, Vec::len);
+                    types.push(json!({"data_type":data_type,"recent_points":points}));
+                    raw_types.push(json!({"data_type":data_type,"response":body}));
+                }
+                Err(error) => types.push(json!({"data_type":data_type,"error":error.to_string()})),
+            }
+        }
+        let report = json!({"schema_version":1,"fetched_at":Utc::now().to_rfc3339(),"start_date":start,"end_date_exclusive":end,
+            "identity_verified":true,"activity_scope_granted":true,"families":reports,"data_available":any_data,
+            "other_types":raw_types,
+            "note":"Availability evidence only. Compare private values with the Google Health app and confirm the device/data path."});
+        self.store.write_json("probe.json", &report)?;
+        Ok(
+            json!({"identity_verified":true,"activity_scope_granted":true,"start_date":start,"end_date_exclusive":end,
+            "families":summaries,"other_types":types,"data_available":any_data,"private_report":self.store.directory.join("probe.json"),
+            "p0_complete":false,"remaining":"Confirm the account/device/data path, app comparison and intended downstream sharing."}),
+        )
+    }
+
+    async fn disconnect(&mut self) -> Result<()> {
+        self.credentials.state = ConnectionState::Disconnected;
+        self.credentials.health_user_id = None;
+        self.credentials.verified_at = None;
+        // Persist disabled state before network access. A failed revoke can be
+        // retried by disconnect, but status/probe can no longer refresh/read.
+        self.store.save(&self.credentials)?;
+        if let Some(token) = self.credentials.token.as_ref() {
+            let revoke = token
+                .refresh_token
+                .as_deref()
+                .unwrap_or(&token.access_token);
+            self.http
+                .post_form(&self.http.revoke_url, &[("token", revoke)])
+                .await
+                .context(
+                    "local access disabled; remote revocation pending, retry google disconnect",
+                )?;
+        }
+        self.credentials.token = None;
+        self.store.save(&self.credentials)?;
+        Ok(())
+    }
+}
+
+fn status(credentials: Option<&Credentials>) -> Value {
+    match credentials {
+        None => {
+            json!({"configured":false,"connection_state":"not_configured","activity_scope_granted":false})
+        }
+        Some(c) => {
+            json!({"configured":true,"connection_state":c.state,"identity_last_verified_at":c.verified_at,
+            "status_is_cached":true,"activity_scope_granted":!matches!(c.state, ConnectionState::NeedsAuthorization | ConnectionState::Disconnected)
+                && c.token.as_ref().is_some_and(|t| t.scopes.iter().any(|s| s == ACTIVITY_SCOPE)),
+            "access_token_expired":c.token.as_ref().map(|t| t.expires_at <= Utc::now().timestamp()),
+            "refresh_token_present":c.token.as_ref().is_some_and(|t| t.refresh_token.is_some()),
+            "remote_revocation_pending":c.state == ConnectionState::Disconnected && c.token.is_some()})
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CallbackState {
+    expected: CsrfToken,
+    host: String,
+    sender: Arc<Mutex<Option<oneshot::Sender<CallbackResult>>>>,
+}
+
+type CallbackResult = std::result::Result<String, &'static str>;
+
+async fn callback(
+    State(state): State<CallbackState>,
+    headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
+) -> Response {
+    let result = validate_callback(&state, &headers, &params);
+    let (code, message) = match result {
+        Ok(result) => {
+            let mut sender = state.sender.lock().unwrap_or_else(|p| p.into_inner());
+            match sender.take() {
+                Some(sender) => {
+                    let denied = result.is_err();
+                    let _ = sender.send(result);
+                    if denied {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            "Authorization declined. Return to the terminal.",
+                        )
+                    } else {
+                        (StatusCode::OK, "Authorization received. You can close this tab and return to the terminal.")
+                    }
+                }
+                None => (
+                    StatusCode::CONFLICT,
+                    "This authorization callback was already used.",
+                ),
+            }
+        }
+        Err(_) => (StatusCode::BAD_REQUEST, "Invalid authorization callback."),
+    };
+    (
+        code,
+        [
+            ("cache-control", "no-store"),
+            ("referrer-policy", "no-referrer"),
+            ("x-content-type-options", "nosniff"),
+        ],
+        message,
+    )
+        .into_response()
+}
+
+fn validate_callback(
+    state: &CallbackState,
+    headers: &HeaderMap,
+    params: &[(String, String)],
+) -> Result<std::result::Result<String, &'static str>> {
+    if headers.get("host").and_then(|v| v.to_str().ok()) != Some(state.host.as_str()) {
+        bail!("invalid callback host");
+    }
+    let get_one = |key: &str| -> Result<Option<&str>> {
+        let mut values = params
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str());
+        let value = values.next();
+        if values.next().is_some() {
+            bail!("duplicate callback parameter");
+        }
+        Ok(value)
+    };
+    let received = get_one("state")?.context("missing callback state")?;
+    if CsrfToken::new(received.into()) != state.expected {
+        bail!("callback state mismatch");
+    }
+    if get_one("error")?.is_some() {
+        if get_one("code")?.is_some() {
+            bail!("ambiguous callback");
+        }
+        return Ok(Err("Google authorization was declined; no token saved"));
+    }
+    let code = get_one("code")?
+        .filter(|s| !s.is_empty() && s.len() <= 4096)
+        .context("missing callback code")?;
+    Ok(Ok(code.to_owned()))
+}
+
+async fn wait_callback(
+    listener: tokio::net::TcpListener,
+    state: CallbackState,
+    receiver: oneshot::Receiver<CallbackResult>,
+    timeout: Duration,
+) -> Result<String> {
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let app = Router::new().route("/", get(callback)).with_state(state);
+    let mut server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+    let received = tokio::select! {
+        result = tokio::time::timeout(timeout, receiver) => match result {
+            Ok(Ok(Ok(code))) => Ok(code),
+            Ok(Ok(Err(error))) => Err(anyhow::anyhow!(error)),
+            Ok(Err(_)) => Err(anyhow::anyhow!("authorization callback closed; no token saved")),
+            Err(_) => Err(anyhow::anyhow!("authorization timed out; no token saved")),
+        },
+        _ = &mut server => Err(anyhow::anyhow!("authorization callback server stopped; no token saved")),
+    };
+    let _ = shutdown_tx.send(());
+    if !server.is_finished()
+        && tokio::time::timeout(Duration::from_secs(2), &mut server)
+            .await
+            .is_err()
+    {
+        server.abort();
+    }
+    received
+}
+
+async fn authorize(
+    store: CredentialStore,
+    client_path: &Path,
+    no_browser: bool,
+    timeout_secs: u64,
+    reconsent: bool,
+) -> Result<GoogleSession> {
+    let mut bytes = Vec::new();
+    File::open(client_path)
+        .context("cannot read Desktop OAuth client JSON")?
+        .take(MAX_CREDENTIAL_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CREDENTIAL_BYTES {
+        bail!("client JSON is too large");
+    }
+    let downloaded: DownloadedClient = serde_json::from_slice(&bytes).map_err(|_| {
+        anyhow::anyhow!("expected a Google Desktop client JSON with an installed object")
+    })?;
+    if downloaded.installed.client_id.is_empty() {
+        bail!("client JSON has no client_id");
+    }
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let host = listener.local_addr()?.to_string();
+    let redirect = format!("http://{host}/");
+    let (url, expected, verifier) =
+        authorization_url(&downloaded.installed.client_id, &redirect, reconsent)?;
+    eprintln!("This grants read access to activity, sleep and health metrics. Tokens and a private probe report are stored locally outside the repository; the local health-mcp server reads data on demand and stores none.");
+    if no_browser {
+        eprintln!("Open this one-time authorization link in your system browser:\n{url}");
+    } else {
+        #[cfg(target_os = "macos")]
+        let opener = "/usr/bin/open";
+        #[cfg(not(target_os = "macos"))]
+        let opener = "xdg-open";
+        let opened = tokio::process::Command::new(opener)
+            .arg(&url)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .context("cannot open system browser; retry with --no-browser")?;
+        if !opened.success() {
+            bail!("cannot open system browser; retry with --no-browser");
+        }
+        eprintln!("Complete consent in your system browser. Waiting up to {timeout_secs} seconds.");
+    }
+    let (sender, receiver) = oneshot::channel();
+    let state = CallbackState {
+        expected,
+        host,
+        sender: Arc::new(Mutex::new(Some(sender))),
+    };
+    let code = wait_callback(listener, state, receiver, Duration::from_secs(timeout_secs)).await?;
+    finish_authorization(
+        store,
+        GoogleHttp::new()?,
+        downloaded.installed,
+        &code,
+        &redirect,
+        &verifier,
+    )
+    .await
+}
+
+fn authorization_url(
+    client_id: &str,
+    redirect: &str,
+    reconsent: bool,
+) -> Result<(String, CsrfToken, PkceCodeVerifier)> {
+    let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
+    let client = BasicClient::new(ClientId::new(client_id.to_owned()))
+        .set_auth_uri(AuthUrl::new(AUTH_URL.into())?)
+        .set_redirect_uri(RedirectUrl::new(redirect.to_owned())?);
+    let mut request = client
+        .authorize_url(CsrfToken::new_random)
+        .add_scopes(SCOPES.iter().map(|s| Scope::new((*s).into())))
+        .set_pkce_challenge(challenge);
+    if reconsent {
+        request = request.add_extra_param("prompt", "consent");
+    }
+    let (url, expected) = request.url();
+    Ok((url.to_string(), expected, verifier))
+}
+
+async fn finish_authorization(
+    store: CredentialStore,
+    http: GoogleHttp,
+    client: ClientConfig,
+    code: &str,
+    redirect: &str,
+    verifier: &PkceCodeVerifier,
+) -> Result<GoogleSession> {
+    let mut form = vec![
+        ("grant_type", "authorization_code"),
+        ("client_id", client.client_id.as_str()),
+        ("code", code),
+        ("redirect_uri", redirect),
+        ("code_verifier", verifier.secret()),
+    ];
+    if let Some(secret) = client.client_secret.as_deref() {
+        form.push(("client_secret", secret));
+    }
+    let bytes = http.post_form(&http.token_url, &form).await?;
+    let token = GoogleHttp::decode::<TokenResponse>(&bytes)?.into_stored(None)?;
+    let credentials = Credentials {
+        client,
+        token: Some(token),
+        state: ConnectionState::Unverified,
+        health_user_id: None,
+        verified_at: None,
+    };
+    store.save(&credentials)?;
+    let mut session = GoogleSession {
+        store,
+        http,
+        credentials,
+    };
+    session.verify_identity().await?;
+    if !session
+        .credentials
+        .token
+        .as_ref()
+        .is_some_and(|t| t.scopes.iter().any(|s| s == ACTIVITY_SCOPE))
+    {
+        bail!("activity scope was not granted; reconnect using google auth --reconsent");
+    }
+    Ok(session)
+}
+
+pub(crate) fn google_config_directory() -> Result<PathBuf> {
+    match std::env::var_os("GOOGLE_HEALTH_CONFIG_DIR") {
+        Some(directory) => Ok(PathBuf::from(directory)),
+        None => Ok(std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .context("HOME is not set; set GOOGLE_HEALTH_CONFIG_DIR")?
+            .join(".health-mcp/google-health")),
+    }
+}
+
+fn load_session(store: CredentialStore) -> Result<GoogleSession> {
+    let credentials = store
+        .load()?
+        .context("Google is not configured; run google auth --client <Desktop JSON path>")?;
+    Ok(GoogleSession {
+        store,
+        http: GoogleHttp::new()?,
+        credentials,
+    })
+}
+
+pub(crate) async fn run(command: GoogleCommand) -> Result<()> {
+    let store = CredentialStore::open(google_config_directory()?)?;
+    let output = match command {
+        GoogleCommand::Auth {
+            client,
+            no_browser,
+            timeout_secs,
+            reconsent,
+        } => {
+            let session = authorize(store, &client, no_browser, timeout_secs, reconsent).await?;
+            status(Some(&session.credentials))
+        }
+        GoogleCommand::Status { online: false } => status(store.load()?.as_ref()),
+        GoogleCommand::Status { online: true } => {
+            let mut session = load_session(store)?;
+            session.verify_identity().await?;
+            let mut output = status(Some(&session.credentials));
+            output["status_is_cached"] = json!(false);
+            output
+        }
+        GoogleCommand::Probe {
+            source_family,
+            compare_sources,
+        } => {
+            let mut session = load_session(store)?;
+            let output = tokio::time::timeout(
+                Duration::from_secs(180),
+                session.probe(source_family, compare_sources),
+            )
+            .await
+            .context("Google availability probe timed out; no complete report saved")??;
+            println!("{}", serde_json::to_string_pretty(&output)?);
+            if output["data_available"] != true {
+                bail!("no step observations found; verify account, device sync and source family (P0 not passed)");
+            }
+            return Ok(());
+        }
+        GoogleCommand::Disconnect => {
+            load_session(store)?.disconnect().await?;
+            json!({"connection_state":"disconnected","remote_revocation_pending":false,"health_cache_deleted":false})
+        }
+    };
+    println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(())
+}
+
+/// Most days one `daily` call may read; each 14-day window is one request.
+const MAX_DAILY_DAYS: i64 = 92;
+
+/// Sanitized cached state for the MCP `status` tool; no network access.
+pub(crate) fn cached_status() -> Result<Value> {
+    let store = CredentialStore::open(google_config_directory()?)?;
+    Ok(status(store.load()?.as_ref()))
+}
+
+/// Daily steps for an inclusive date range, read live from Google Health.
+pub(crate) async fn daily_steps(start: NaiveDate, last: NaiveDate) -> Result<Value> {
+    let mut session = load_session(CredentialStore::open(google_config_directory()?)?)?;
+    daily_steps_in(&mut session, start, last).await
+}
+
+/// Days without an observation stay `null` (never 0); `complete` is false for
+/// today, whose total is still growing.
+async fn daily_steps_in(
+    session: &mut GoogleSession,
+    start: NaiveDate,
+    last: NaiveDate,
+) -> Result<Value> {
+    let today = Local::now().date_naive();
+    if last < start || last > today {
+        bail!("end_date must be between start_date and today ({today})");
+    }
+    if (last - start).num_days() >= MAX_DAILY_DAYS {
+        bail!("at most {MAX_DAILY_DAYS} days per call");
+    }
+    session.ensure_token().await?;
+    let end = last.succ_opt().context("end_date overflows")?;
+    let mut days = Vec::new();
+    let mut cursor = start;
+    while cursor < end {
+        let window_end = (cursor + chrono::Duration::days(14)).min(end);
+        for day in session
+            .steps(cursor, window_end, SourceFamily::AllSources)
+            .await?
+        {
+            days.push(json!({"date":day.date,"steps":day.steps,"presence":day.presence,"complete":day.date < today}));
+        }
+        cursor = window_end;
+    }
+    Ok(
+        json!({"source":"google-health","source_family":SourceFamily::AllSources.name(),"days":days}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::to_bytes, extract::Request, routing::any, Json};
+    use std::{
+        collections::VecDeque,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct Temporary(PathBuf);
+    impl Temporary {
+        fn new() -> Self {
+            Self(std::env::temp_dir().join(format!(
+                "google-health-test-{}-{}",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            )))
+        }
+        fn store(&self) -> Result<CredentialStore> {
+            CredentialStore::open(self.0.clone())
+        }
+    }
+    impl Drop for Temporary {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[derive(Clone)]
+    struct Replies {
+        responses: Arc<Mutex<VecDeque<(StatusCode, Value)>>>,
+        calls: Arc<Mutex<Vec<(String, String, String)>>>,
+    }
+    struct Mock {
+        base: String,
+        task: tokio::task::JoinHandle<()>,
+        replies: Replies,
+    }
+    impl Drop for Mock {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+    impl Mock {
+        async fn start(responses: Vec<(StatusCode, Value)>) -> Self {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let replies = Replies {
+                responses: Arc::new(Mutex::new(responses.into())),
+                calls: Arc::new(Mutex::new(Vec::new())),
+            };
+            let app = Router::new()
+                .fallback(any(
+                    |State(replies): State<Replies>, request: Request| async move {
+                        let (parts, body) = request.into_parts();
+                        let body = to_bytes(body, 1024 * 1024).await.unwrap();
+                        replies.calls.lock().unwrap().push((
+                            parts.uri.path().to_string(),
+                            parts
+                                .headers
+                                .get("authorization")
+                                .and_then(|h| h.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned(),
+                            String::from_utf8(body.to_vec()).unwrap(),
+                        ));
+                        let response = replies
+                            .responses
+                            .lock()
+                            .unwrap()
+                            .pop_front()
+                            .unwrap_or((StatusCode::INTERNAL_SERVER_ERROR, json!({})));
+                        (response.0, Json(response.1))
+                    },
+                ))
+                .with_state(replies.clone());
+            let task = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            Self {
+                base,
+                task,
+                replies,
+            }
+        }
+    }
+
+    fn credentials(expired: bool) -> Credentials {
+        Credentials {
+            client: ClientConfig {
+                client_id: "synthetic-client".into(),
+                client_secret: Some("CLIENT_SECRET_MARKER".into()),
+            },
+            token: Some(StoredToken {
+                access_token: "ACCESS_SECRET_MARKER".into(),
+                refresh_token: Some("REFRESH_SECRET_MARKER".into()),
+                expires_at: Utc::now().timestamp() + if expired { -1 } else { 3600 },
+                scopes: vec![ACTIVITY_SCOPE.into()],
+            }),
+            state: ConnectionState::Connected,
+            health_user_id: Some("PRIVATE_ID_MARKER".into()),
+            verified_at: Some(123),
+        }
+    }
+
+    fn refreshed() -> Value {
+        json!({"access_token":"NEW_ACCESS_MARKER","token_type":"Bearer","expires_in":3600})
+    }
+    fn identity() -> Value {
+        json!({"healthUserId":"PRIVATE_ID_MARKER"})
+    }
+
+    const STEPS_JSON: &str = r#"{"rollupDataPoints":[
+        {"civilStartTime":{"date":{"year":2026,"month":10,"day":7}},"civilEndTime":{"date":{"year":2026,"month":10,"day":8}},"steps":{"countSum":"1000"}},
+        {"civilStartTime":{"date":{"year":2026,"month":10,"day":8}},"civilEndTime":{"date":{"year":2026,"month":10,"day":9}},"steps":{"countSum":"0"}}
+    ]}"#;
+
+    #[test]
+    fn tokens_keep_old_refresh_and_scope_but_initial_scope_is_not_inferred() -> Result<()> {
+        let c = credentials(false);
+        let response: TokenResponse = GoogleHttp::decode(&serde_json::to_vec(&refreshed())?)?;
+        let stored = response.into_stored(c.token.as_ref())?;
+        assert_eq!(
+            stored.refresh_token.as_deref(),
+            Some("REFRESH_SECRET_MARKER")
+        );
+        assert_eq!(stored.scopes, vec![ACTIVITY_SCOPE]);
+        let response: TokenResponse = GoogleHttp::decode(&serde_json::to_vec(&refreshed())?)?;
+        assert!(response.into_stored(None)?.scopes.is_empty());
+        let response: TokenResponse = GoogleHttp::decode(
+            br#"{"access_token":"safe","token_type":"Bearer","expires_in":1,"scope":""}"#,
+        )?;
+        assert!(response.into_stored(c.token.as_ref())?.scopes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn public_status_does_not_contain_credentials_or_identity() {
+        let output = status(Some(&credentials(true))).to_string();
+        for private in [
+            "CLIENT_SECRET_MARKER",
+            "ACCESS_SECRET_MARKER",
+            "REFRESH_SECRET_MARKER",
+            "PRIVATE_ID_MARKER",
+        ] {
+            assert!(!output.contains(private));
+        }
+        assert!(output.contains("\"access_token_expired\":true"));
+    }
+
+    #[test]
+    fn state_files_are_private_atomic_and_exclusively_owned() -> Result<()> {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        let temporary = Temporary::new();
+        let store = temporary.store()?;
+        store.save(&credentials(false))?;
+        assert_eq!(fs::metadata(&temporary.0)?.mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::metadata(temporary.0.join("credentials.json"))?.mode() & 0o777,
+            0o600
+        );
+        assert!(temporary.store().is_err());
+        store.save(&credentials(true))?;
+        assert!(store.load()?.unwrap().token.unwrap().expires_at < Utc::now().timestamp());
+        assert!(!temporary
+            .0
+            .join(format!(".credentials.json.{}.tmp", std::process::id()))
+            .exists());
+        fs::set_permissions(
+            temporary.0.join("credentials.json"),
+            fs::Permissions::from_mode(0o644),
+        )?;
+        assert!(store.load().is_err());
+        fs::remove_file(temporary.0.join("credentials.json"))?;
+        symlink(
+            temporary.0.join("credentials.lock"),
+            temporary.0.join("credentials.json"),
+        )?;
+        assert!(store.load().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn authorization_uses_only_activity_scope_and_pkce_s256() -> Result<()> {
+        let (url, state, verifier) =
+            authorization_url("synthetic-client", "http://127.0.0.1:12345/", false)?;
+        let url = reqwest::Url::parse(&url)?;
+        let params: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(params["scope"], SCOPES.join(" "));
+        assert_eq!(params["code_challenge_method"], "S256");
+        assert_eq!(params["state"], *state.secret());
+        assert!(!params.contains_key("prompt"));
+        assert!((43..=128).contains(&verifier.secret().len()));
+        assert!(!url.as_str().contains(verifier.secret()));
+        let (url, _, _) = authorization_url("synthetic-client", "http://127.0.0.1:12345/", true)?;
+        assert!(url.contains("prompt=consent"));
+        Ok(())
+    }
+
+    fn callback_state(
+        host: String,
+    ) -> (
+        CallbackState,
+        oneshot::Receiver<std::result::Result<String, &'static str>>,
+    ) {
+        let (sender, receiver) = oneshot::channel();
+        (
+            CallbackState {
+                expected: CsrfToken::new("EXPECTED_STATE".into()),
+                host,
+                sender: Arc::new(Mutex::new(Some(sender))),
+            },
+            receiver,
+        )
+    }
+
+    #[tokio::test]
+    async fn callback_checks_host_state_duplicates_denial_timeout_and_single_use() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let host = listener.local_addr()?.to_string();
+        let (state, receiver) = callback_state(host.clone());
+        let task = tokio::spawn(wait_callback(
+            listener,
+            state,
+            receiver,
+            Duration::from_secs(2),
+        ));
+        let http = reqwest::Client::new();
+        let base = format!("http://{host}");
+        for query in [
+            "state=WRONG&code=SECRET",
+            "state=EXPECTED_STATE&state=EXPECTED_STATE&code=SECRET",
+            "state=EXPECTED_STATE&code=SECRET&error=denied",
+        ] {
+            let response = http.get(format!("{base}/?{query}")).send().await?;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(!response.text().await?.contains("SECRET"));
+        }
+        let response = http
+            .get(format!("{base}/?state=EXPECTED_STATE&code=SECRET"))
+            .header("host", "attacker.invalid")
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let response = http
+            .get(format!("{base}/?state=EXPECTED_STATE&code=SECRET"))
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert!(!response.text().await?.contains("SECRET"));
+        assert_eq!(task.await??, "SECRET");
+
+        let (state, receiver) = callback_state("127.0.0.1:1".into());
+        let app = Router::new().route("/", get(callback)).with_state(state);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for expected in [StatusCode::BAD_REQUEST, StatusCode::CONFLICT] {
+            let response = http
+                .get(format!("http://{addr}/?state=EXPECTED_STATE&error=denied"))
+                .header("host", "127.0.0.1:1")
+                .send()
+                .await?;
+            assert_eq!(response.status(), expected);
+        }
+        assert!(receiver.await?.is_err());
+        server.abort();
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let (state, receiver) = callback_state(listener.local_addr()?.to_string());
+        assert!(
+            wait_callback(listener, state, receiver, Duration::from_millis(20))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("timed out")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn auth_exchanges_code_and_checks_identity_before_connected() -> Result<()> {
+        let temporary = Temporary::new();
+        let mock = Mock::start(vec![(StatusCode::OK, json!({"access_token":"ACCESS_SECRET_MARKER","refresh_token":"REFRESH_SECRET_MARKER","token_type":"Bearer","expires_in":3600,"scope":ACTIVITY_SCOPE})), (StatusCode::OK, identity())]).await;
+        let (_, _, verifier) =
+            authorization_url("synthetic-client", "http://127.0.0.1:12345/", false)?;
+        let session = finish_authorization(
+            temporary.store()?,
+            GoogleHttp::mock(&mock.base)?,
+            credentials(false).client,
+            "CODE_SECRET_MARKER",
+            "http://127.0.0.1:12345/",
+            &verifier,
+        )
+        .await?;
+        assert_eq!(
+            status(Some(&session.credentials))["connection_state"],
+            "connected"
+        );
+        let calls = mock.replies.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "/token");
+        let params: std::collections::HashMap<_, _> =
+            reqwest::Url::parse(&format!("http://localhost/?{}", calls[0].2))?
+                .query_pairs()
+                .into_owned()
+                .collect();
+        assert_eq!(params["grant_type"], "authorization_code");
+        assert_eq!(params["code_verifier"], *verifier.secret());
+        assert_eq!(params["code"], "CODE_SECRET_MARKER");
+        assert_eq!(calls[1].1, "Bearer ACCESS_SECRET_MARKER");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unlinked_account_is_not_connected_and_error_is_sanitized() -> Result<()> {
+        let temporary = Temporary::new();
+        let mock = Mock::start(vec![(StatusCode::BAD_REQUEST, json!({"error":{"message":"PRIVATE_SECRET_MARKER","details":[{"reason":"ACCOUNT_NOT_LINKED"}]}}))]).await;
+        let mut session = GoogleSession {
+            store: temporary.store()?,
+            http: GoogleHttp::mock(&mock.base)?,
+            credentials: credentials(false),
+        };
+        let error = session.verify_identity().await.unwrap_err().to_string();
+        assert!(error.contains("ACCOUNT_NOT_LINKED"));
+        assert!(!error.contains("PRIVATE_SECRET_MARKER"));
+        assert_eq!(
+            status(session.store.load()?.as_ref())["connection_state"],
+            "account_not_linked"
+        );
+        assert_eq!(mock.replies.calls.lock().unwrap().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_token_refresh_is_serialized_and_invalid_grant_disables_reads() -> Result<()> {
+        let temporary = Temporary::new();
+        let mock = Mock::start(vec![
+            (StatusCode::OK, refreshed()),
+            (StatusCode::OK, identity()),
+            (StatusCode::OK, identity()),
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"error":"invalid_grant","error_description":"PRIVATE_SECRET_MARKER"}),
+            ),
+        ])
+        .await;
+        let mut session = GoogleSession {
+            store: temporary.store()?,
+            http: GoogleHttp::mock(&mock.base)?,
+            credentials: credentials(true),
+        };
+        session.verify_identity().await?;
+        session.verify_identity().await?;
+        assert_eq!(
+            mock.replies
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.0 == "/token")
+                .count(),
+            1
+        );
+        let error = session.refresh().await.unwrap_err().to_string();
+        assert!(error.contains("INVALID_GRANT"));
+        assert!(!error.contains("PRIVATE_SECRET_MARKER"));
+        assert!(session.verify_identity().await.is_err());
+        assert_eq!(mock.replies.calls.lock().unwrap().len(), 4);
+        assert_eq!(
+            status(session.store.load()?.as_ref())["connection_state"],
+            "needs_authorization"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn server_401_refreshes_once_and_partial_scope_blocks_only_activity() -> Result<()> {
+        let temporary = Temporary::new();
+        let mock = Mock::start(vec![
+            (StatusCode::UNAUTHORIZED, json!({})),
+            (StatusCode::OK, refreshed()),
+            (StatusCode::OK, identity()),
+            (StatusCode::OK, identity()),
+        ])
+        .await;
+        let mut session = GoogleSession {
+            store: temporary.store()?,
+            http: GoogleHttp::mock(&mock.base)?,
+            credentials: credentials(false),
+        };
+        session.verify_identity().await?;
+        assert_eq!(mock.replies.calls.lock().unwrap().len(), 3);
+        session.credentials.token.as_mut().unwrap().scopes =
+            vec!["https://www.googleapis.com/auth/googlehealth.sleep.readonly".into()];
+        assert!(session
+            .probe(SourceFamily::AllSources, false)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("activity scope"));
+        assert_eq!(mock.replies.calls.lock().unwrap().len(), 4);
+        assert!(!temporary.0.join("probe.json").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_probe_is_separate_from_sanitized_output() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let temporary = Temporary::new();
+        let end = Local::now().date_naive();
+        let start = end - chrono::Duration::days(7);
+        let civil = |date: chrono::NaiveDate| {
+            use chrono::Datelike;
+            json!({"date":{"year":date.year(),"month":date.month(),"day":date.day()}})
+        };
+        let data = json!({"rollupDataPoints":[{"civilStartTime":civil(start),"civilEndTime":civil(start.succ_opt().unwrap()),"steps":{"countSum":"54321"}}]});
+        let mock = Mock::start(vec![
+            (StatusCode::OK, identity()),
+            (StatusCode::OK, data),
+            (StatusCode::OK, json!({"dataPoints":[{"sleep":{}}]})),
+            (StatusCode::FORBIDDEN, json!({})),
+            (StatusCode::OK, json!({})),
+        ])
+        .await;
+        let mut session = GoogleSession {
+            store: temporary.store()?,
+            http: GoogleHttp::mock(&mock.base)?,
+            credentials: credentials(false),
+        };
+        let output = session.probe(SourceFamily::AllSources, false).await?;
+        assert_eq!(output["data_available"], true);
+        assert_eq!(output["other_types"][0]["recent_points"], 1);
+        assert_eq!(
+            output["other_types"][1]["error"],
+            ApiError::PermissionDenied.to_string()
+        );
+        assert_eq!(output["other_types"][2]["recent_points"], 0);
+        assert_eq!(output["families"][0]["observed_days"], 1);
+        assert_eq!(output["p0_complete"], false);
+        assert!(!output.to_string().contains("54321"));
+        assert!(!output.to_string().contains("PRIVATE_ID_MARKER"));
+        let report: Value = serde_json::from_slice(&fs::read(temporary.0.join("probe.json"))?)?;
+        assert_eq!(report["families"][0]["days"][0]["steps"], 54321);
+        assert_eq!(
+            fs::metadata(temporary.0.join("probe.json"))?.mode() & 0o777,
+            0o600
+        );
+        assert!(!temporary.0.join("health.db").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_disconnect_stops_access_and_can_retry_remote_revoke() -> Result<()> {
+        let temporary = Temporary::new();
+        let mock = Mock::start(vec![
+            (
+                StatusCode::BAD_GATEWAY,
+                json!({"message":"PRIVATE_SECRET_MARKER"}),
+            ),
+            (StatusCode::OK, json!({})),
+        ])
+        .await;
+        let mut session = GoogleSession {
+            store: temporary.store()?,
+            http: GoogleHttp::mock(&mock.base)?,
+            credentials: credentials(false),
+        };
+        assert!(session.disconnect().await.is_err());
+        assert_eq!(
+            status(session.store.load()?.as_ref())["remote_revocation_pending"],
+            true
+        );
+        assert!(session.verify_identity().await.is_err());
+        assert_eq!(mock.replies.calls.lock().unwrap().len(), 1);
+        session.disconnect().await?;
+        assert!(session.store.load()?.unwrap().token.is_none());
+        assert_eq!(mock.replies.calls.lock().unwrap().len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_retry_is_bounded_and_permission_errors_are_not_retried() -> Result<()> {
+        let mock = Mock::start(vec![
+            (StatusCode::TOO_MANY_REQUESTS, json!({})),
+            (StatusCode::OK, identity()),
+            (
+                StatusCode::FORBIDDEN,
+                json!({"error":{"message":"PRIVATE_SECRET_MARKER"}}),
+            ),
+        ])
+        .await;
+        let http = GoogleHttp::mock(&mock.base)?;
+        assert_eq!(
+            http.identity("synthetic-access").await?,
+            "PRIVATE_ID_MARKER"
+        );
+        assert_eq!(mock.replies.calls.lock().unwrap().len(), 2);
+        assert_eq!(
+            http.identity("synthetic-access").await,
+            Err(ApiError::PermissionDenied)
+        );
+        assert_eq!(mock.replies.calls.lock().unwrap().len(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repeated_401_requires_reauthorization_without_further_requests() -> Result<()> {
+        let temporary = Temporary::new();
+        let mock = Mock::start(vec![
+            (StatusCode::UNAUTHORIZED, json!({})),
+            (StatusCode::OK, refreshed()),
+            (StatusCode::UNAUTHORIZED, json!({})),
+        ])
+        .await;
+        let mut session = GoogleSession {
+            store: temporary.store()?,
+            http: GoogleHttp::mock(&mock.base)?,
+            credentials: credentials(false),
+        };
+        assert!(session.verify_identity().await.is_err());
+        assert!(session.verify_identity().await.is_err());
+        assert_eq!(
+            status(session.store.load()?.as_ref())["connection_state"],
+            "needs_authorization"
+        );
+        assert_eq!(
+            status(session.store.load()?.as_ref())["activity_scope_granted"],
+            false
+        );
+        assert_eq!(mock.replies.calls.lock().unwrap().len(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oversized_body_is_rejected_without_echoing_or_retry() -> Result<()> {
+        let mock = Mock::start(vec![(
+            StatusCode::OK,
+            json!({"healthUserId":"x".repeat(1024*1024)}),
+        )])
+        .await;
+        assert_eq!(
+            GoogleHttp::mock(&mock.base)?
+                .identity("synthetic-access")
+                .await,
+            Err(ApiError::InvalidResponse)
+        );
+        assert_eq!(mock.replies.calls.lock().unwrap().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_probe_stays_unknown_and_does_not_pass_p0() -> Result<()> {
+        let temporary = Temporary::new();
+        let mock = Mock::start(vec![
+            (StatusCode::OK, identity()),
+            (StatusCode::OK, json!({})),
+            (StatusCode::OK, json!({})),
+            (StatusCode::OK, json!({})),
+            (StatusCode::OK, json!({})),
+        ])
+        .await;
+        let mut session = GoogleSession {
+            store: temporary.store()?,
+            http: GoogleHttp::mock(&mock.base)?,
+            credentials: credentials(false),
+        };
+        let output = session.probe(SourceFamily::AllSources, false).await?;
+        assert_eq!(output["data_available"], false);
+        assert_eq!(output["families"][0]["unknown_days"], 7);
+        assert_eq!(output["families"][0]["true_zero_days"], 0);
+        assert_eq!(output["p0_complete"], false);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn daily_splits_into_14_day_windows_and_keeps_unknown_null() -> Result<()> {
+        let temporary = Temporary::new();
+        let mock = Mock::start(vec![
+            (StatusCode::OK, serde_json::from_str(STEPS_JSON)?),
+            (StatusCode::OK, json!({})),
+        ])
+        .await;
+        let mut session = GoogleSession {
+            store: temporary.store()?,
+            http: GoogleHttp::mock(&mock.base)?,
+            credentials: credentials(false),
+        };
+        // Two windows: [09-25, 10-09) carries STEPS_JSON, [10-09, 10-15) is empty.
+        let start = NaiveDate::from_ymd_opt(2026, 9, 25).unwrap();
+        let last = NaiveDate::from_ymd_opt(2026, 10, 14).unwrap();
+        let output = daily_steps_in(&mut session, start, last).await?;
+        let days = output["days"].as_array().unwrap();
+        assert_eq!(days.len(), 20);
+        assert_eq!(days[12]["steps"], 1000);
+        assert_eq!(days[13]["presence"], "true_zero");
+        assert_eq!(days[19]["steps"], Value::Null);
+        assert_eq!(mock.replies.calls.lock().unwrap().len(), 2);
+        assert!(!output.to_string().contains("PRIVATE_ID_MARKER"));
+        assert!(daily_steps_in(&mut session, last, start).await.is_err());
+        Ok(())
+    }
+}
