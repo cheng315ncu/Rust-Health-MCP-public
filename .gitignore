@@ -1,4 +1,12 @@
+# Build output and local secrets
+server/target/
+.env
+
+# Local agent and editor tool state
 .codegraph/
 .cursor/
+.pi/
 .serena/
+
+# Windows download markers
 *:Zone.Identifier
