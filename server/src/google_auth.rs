@@ -381,7 +381,7 @@ impl GoogleSession {
             .as_ref()
             .is_some_and(|t| t.scopes.iter().any(|s| s == scope))
         {
-            bail!("required Google read scope was not granted; reconnect using google auth --reconsent");
+            bail!("required Google read scope {scope} was not granted; reconnect using google auth --reconsent");
         }
         Ok(())
     }
@@ -418,14 +418,7 @@ impl GoogleSession {
 
     async fn probe(&mut self, family: SourceFamily, compare: bool) -> Result<Value> {
         self.verify_identity().await?;
-        if !self
-            .credentials
-            .token
-            .as_ref()
-            .is_some_and(|token| token.scopes.iter().any(|s| s == ACTIVITY_SCOPE))
-        {
-            bail!("activity scope was not granted; reconnect using google auth --reconsent");
-        }
+        self.require_scope(ACTIVITY_SCOPE)?;
         let end = Local::now().date_naive();
         let start = end
             .checked_sub_signed(chrono::Duration::days(7))
@@ -761,14 +754,7 @@ async fn finish_authorization(
         credentials,
     };
     session.verify_identity().await?;
-    if !session
-        .credentials
-        .token
-        .as_ref()
-        .is_some_and(|t| t.scopes.iter().any(|s| s == ACTIVITY_SCOPE))
-    {
-        bail!("activity scope was not granted; reconnect using google auth --reconsent");
-    }
+    session.require_scope(ACTIVITY_SCOPE)?;
     Ok(session)
 }
 
@@ -1375,7 +1361,7 @@ mod tests {
             .await
             .unwrap_err()
             .to_string()
-            .contains("activity scope"));
+            .contains(ACTIVITY_SCOPE));
         assert_eq!(mock.replies.calls.lock().unwrap().len(), 4);
         assert!(!temporary.0.join("probe.json").exists());
         Ok(())
