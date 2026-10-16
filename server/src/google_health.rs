@@ -3,11 +3,14 @@
 use std::{collections::BTreeMap, fmt, time::Duration};
 
 use anyhow::{bail, Context, Result};
-use chrono::{Datelike, NaiveDate};
+use chrono::{DateTime, Datelike, NaiveDate};
 use clap::ValueEnum;
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
+
+mod data;
+pub(crate) use data::{parse_activity, parse_records};
 
 pub(crate) const ACTIVITY_SCOPE: &str =
     "https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly";
@@ -41,6 +44,81 @@ impl SourceFamily {
             Self::AllSources => "all-sources",
             Self::GoogleSources => "google-sources",
             Self::GoogleWearables => "google-wearables",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DailyMetric {
+    Steps,
+    Distance,
+    ActiveCalories,
+    TotalCalories,
+}
+
+impl DailyMetric {
+    fn data_type(self) -> &'static str {
+        match self {
+            Self::Steps => "steps",
+            Self::Distance => "distance",
+            Self::ActiveCalories => "active-energy-burned",
+            Self::TotalCalories => "total-calories",
+        }
+    }
+
+    fn wire_field(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Steps => ("steps", "countSum"),
+            Self::Distance => ("distance", "millimetersSum"),
+            Self::ActiveCalories => ("activeEnergyBurned", "kcalSum"),
+            Self::TotalCalories => ("totalCalories", "kcalSum"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RecordKind {
+    Sleep,
+    Exercise,
+    HeartRate,
+}
+
+impl RecordKind {
+    fn data_type(self) -> &'static str {
+        match self {
+            Self::Sleep => "sleep",
+            Self::Exercise => "exercise",
+            Self::HeartRate => "heart-rate",
+        }
+    }
+
+    fn wire_field(self) -> &'static str {
+        match self {
+            Self::Sleep => "sleep",
+            Self::Exercise => "exercise",
+            Self::HeartRate => "heartRate",
+        }
+    }
+
+    pub(crate) fn scope(self) -> &'static str {
+        match self {
+            Self::Sleep => SLEEP_SCOPE,
+            Self::Exercise => ACTIVITY_SCOPE,
+            Self::HeartRate => METRICS_SCOPE,
+        }
+    }
+}
+
+pub(crate) enum HealthQuery<'a> {
+    Daily(DailyMetric, NaiveDate, NaiveDate, SourceFamily),
+    Records(RecordKind, &'a str, Option<&'a str>),
+}
+
+impl HealthQuery<'_> {
+    pub(crate) fn scope(&self) -> &'static str {
+        match self {
+            Self::Daily(..) => ACTIVITY_SCOPE,
+            Self::Records(kind, ..) => kind.scope(),
         }
     }
 }
@@ -228,25 +306,50 @@ impl GoogleHttp {
         Self::decode(&bytes)
     }
 
-    pub(crate) async fn steps(
+    pub(crate) async fn read_data(
         &self,
         token: &str,
-        start: NaiveDate,
-        end: NaiveDate,
-        family: SourceFamily,
-    ) -> std::result::Result<Vec<DaySteps>, ApiError> {
-        let body = rollup_request(start, end, family).map_err(|_| ApiError::InvalidRequest)?;
-        let url = format!(
-            "{}/users/me/dataTypes/steps/dataPoints:dailyRollUp",
-            self.api_url
-        );
-        let bytes = self
-            .send(
-                || self.client.post(&url).bearer_auth(token).json(&body),
-                true,
-            )
-            .await?;
-        parse_steps(&bytes, start, end).map_err(|_| ApiError::InvalidResponse)
+        query: &HealthQuery<'_>,
+    ) -> std::result::Result<Vec<u8>, ApiError> {
+        match query {
+            HealthQuery::Daily(metric, start, end, family) => {
+                let body =
+                    rollup_request(*start, *end, *family).map_err(|_| ApiError::InvalidRequest)?;
+                let url = format!(
+                    "{}/users/me/dataTypes/{}/dataPoints:dailyRollUp",
+                    self.api_url,
+                    metric.data_type()
+                );
+                self.send(
+                    || self.client.post(&url).bearer_auth(token).json(&body),
+                    true,
+                )
+                .await
+            }
+            HealthQuery::Records(kind, filter, page_token) => {
+                let url = format!(
+                    "{}/users/me/dataTypes/{}/dataPoints",
+                    self.api_url,
+                    kind.data_type()
+                );
+                let page_size = if matches!(kind, RecordKind::HeartRate) {
+                    "1000"
+                } else {
+                    "25"
+                };
+                let mut url = reqwest::Url::parse(&url).map_err(|_| ApiError::InvalidRequest)?;
+                url.query_pairs_mut()
+                    .append_pair("pageSize", page_size)
+                    .append_pair("filter", filter);
+                if let Some(token) = page_token {
+                    url.query_pairs_mut().append_pair("pageToken", token);
+                }
+                // Sleep listing rejects an explicit dataSourceFamily. The default
+                // includes all available sources and must not be labeled Xiaomi.
+                self.send(|| self.client.get(url.clone()).bearer_auth(token), true)
+                    .await
+            }
+        }
     }
 }
 
@@ -336,7 +439,7 @@ impl CivilTime {
     }
 }
 
-fn parse_steps(bytes: &[u8], start: NaiveDate, end: NaiveDate) -> Result<Vec<DaySteps>> {
+pub(crate) fn parse_steps(bytes: &[u8], start: NaiveDate, end: NaiveDate) -> Result<Vec<DaySteps>> {
     let response: RollupResponse = GoogleHttp::decode(bytes)?;
     if response.next_page_token.is_some() {
         bail!("unexpected daily rollup pagination; probe is incomplete");

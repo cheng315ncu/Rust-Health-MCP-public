@@ -28,7 +28,8 @@ use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
 use crate::google_health::{
-    ApiError, DaySteps, GoogleHttp, SourceFamily, ACTIVITY_SCOPE, PROBE_TYPES, SCOPES,
+    self, ApiError, DailyMetric, DaySteps, GoogleHttp, HealthQuery, RecordKind, SourceFamily,
+    ACTIVITY_SCOPE, PROBE_TYPES, SCOPES,
 };
 
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -373,33 +374,27 @@ impl GoogleSession {
         }
     }
 
-    /// Reads daily steps; a 401 refreshes once, a second 401 disables access.
-    async fn steps(
-        &mut self,
-        start: NaiveDate,
-        end: NaiveDate,
-        family: SourceFamily,
-    ) -> Result<Vec<DaySteps>> {
-        let mut result = self
-            .http
-            .steps(self.access_token()?, start, end, family)
-            .await;
+    fn require_scope(&self, scope: &str) -> Result<()> {
+        if !self
+            .credentials
+            .token
+            .as_ref()
+            .is_some_and(|t| t.scopes.iter().any(|s| s == scope))
+        {
+            bail!("required Google read scope was not granted; reconnect using google auth --reconsent");
+        }
+        Ok(())
+    }
+
+    /// All health reads share refresh, scope checks and the repeated-401 guard.
+    async fn read(&mut self, query: &HealthQuery<'_>) -> Result<Vec<u8>> {
+        self.ensure_token().await?;
+        self.require_scope(query.scope())?;
+        let mut result = self.http.read_data(self.access_token()?, query).await;
         if matches!(result, Err(ApiError::Unauthorized)) {
             self.refresh().await?;
-            if !self
-                .credentials
-                .token
-                .as_ref()
-                .is_some_and(|t| t.scopes.iter().any(|s| s == ACTIVITY_SCOPE))
-            {
-                bail!(
-                    "activity scope is no longer granted; reconnect using google auth --reconsent"
-                );
-            }
-            result = self
-                .http
-                .steps(self.access_token()?, start, end, family)
-                .await;
+            self.require_scope(query.scope())?;
+            result = self.http.read_data(self.access_token()?, query).await;
         }
         if matches!(result, Err(ApiError::Unauthorized)) {
             self.credentials.state = ConnectionState::NeedsAuthorization;
@@ -407,6 +402,18 @@ impl GoogleSession {
             self.store.save(&self.credentials)?;
         }
         Ok(result?)
+    }
+
+    async fn steps(
+        &mut self,
+        start: NaiveDate,
+        end: NaiveDate,
+        family: SourceFamily,
+    ) -> Result<Vec<DaySteps>> {
+        let bytes = self
+            .read(&HealthQuery::Daily(DailyMetric::Steps, start, end, family))
+            .await?;
+        google_health::parse_steps(&bytes, start, end).map_err(|_| ApiError::InvalidResponse.into())
     }
 
     async fn probe(&mut self, family: SourceFamily, compare: bool) -> Result<Value> {
@@ -854,15 +861,9 @@ async fn daily_steps_in(
     start: NaiveDate,
     last: NaiveDate,
 ) -> Result<Value> {
+    let end = date_range_end(start, last)?;
     let today = Local::now().date_naive();
-    if last < start || last > today {
-        bail!("end_date must be between start_date and today ({today})");
-    }
-    if (last - start).num_days() >= MAX_DAILY_DAYS {
-        bail!("at most {MAX_DAILY_DAYS} days per call");
-    }
     session.ensure_token().await?;
-    let end = last.succ_opt().context("end_date overflows")?;
     let mut days = Vec::new();
     let mut cursor = start;
     while cursor < end {
@@ -878,6 +879,95 @@ async fn daily_steps_in(
     Ok(
         json!({"source":"google-health","source_family":SourceFamily::AllSources.name(),"days":days}),
     )
+}
+
+pub(crate) fn date_range_end(start: NaiveDate, last: NaiveDate) -> Result<NaiveDate> {
+    let today = Local::now().date_naive();
+    if last < start || last > today {
+        bail!("end_date must be between start_date and today ({today})");
+    }
+    if (last - start).num_days() >= MAX_DAILY_DAYS {
+        bail!("at most {MAX_DAILY_DAYS} days per call");
+    }
+    last.succ_opt().context("end_date overflows")
+}
+
+/// Daily reconciled aggregates; active kcal and total kcal are separate values.
+pub(crate) async fn daily_activity(start: NaiveDate, last: NaiveDate) -> Result<Value> {
+    date_range_end(start, last)?;
+    let mut session = load_session(CredentialStore::open(google_config_directory()?)?)?;
+    tokio::time::timeout(
+        Duration::from_secs(180),
+        daily_activity_in(&mut session, start, last),
+    )
+    .await
+    .context("Google daily activity query timed out")?
+}
+
+async fn daily_activity_in(
+    session: &mut GoogleSession,
+    start: NaiveDate,
+    last: NaiveDate,
+) -> Result<Value> {
+    let end = date_range_end(start, last)?;
+    let today = Local::now().date_naive();
+    let mut days: Vec<Value> = (0..(end-start).num_days()).map(|offset| {
+        let date = start + chrono::Duration::days(offset);
+        json!({"date":date,"distance_meters":null,"active_calories_kcal":null,"total_calories_kcal":null,"complete":date < today})
+    }).collect();
+    let mut cursor = start;
+    while cursor < end {
+        let window_end = (cursor + chrono::Duration::days(14)).min(end);
+        for (metric, field) in [
+            (DailyMetric::Distance, "distance_meters"),
+            (DailyMetric::ActiveCalories, "active_calories_kcal"),
+            (DailyMetric::TotalCalories, "total_calories_kcal"),
+        ] {
+            let bytes = session
+                .read(&HealthQuery::Daily(
+                    metric,
+                    cursor,
+                    window_end,
+                    SourceFamily::AllSources,
+                ))
+                .await?;
+            let values = google_health::parse_activity(&bytes, metric, cursor, window_end)?;
+            let offset = (cursor - start).num_days() as usize;
+            for (index, value) in values.into_iter().enumerate() {
+                days[offset + index][field] = json!(value);
+            }
+        }
+        cursor = window_end;
+    }
+    Ok(json!({"source":"google-health","source_family":"all-sources","days":days}))
+}
+
+pub(crate) async fn records(
+    kind: RecordKind,
+    filter: &str,
+    page_token: Option<&str>,
+) -> Result<Value> {
+    if page_token.is_some_and(|t| t.is_empty() || t.len() > 4096) {
+        bail!("page_token must contain 1 to 4096 bytes");
+    }
+    let mut session = load_session(CredentialStore::open(google_config_directory()?)?)?;
+    records_in(&mut session, kind, filter, page_token).await
+}
+
+async fn records_in(
+    session: &mut GoogleSession,
+    kind: RecordKind,
+    filter: &str,
+    page_token: Option<&str>,
+) -> Result<Value> {
+    let bytes = session
+        .read(&HealthQuery::Records(kind, filter, page_token))
+        .await?;
+    let result = google_health::parse_records(&bytes, kind)?;
+    if page_token.is_some() && result["next_page_token"].as_str() == page_token {
+        bail!(ApiError::InvalidResponse);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -941,7 +1031,7 @@ mod tests {
                         let (parts, body) = request.into_parts();
                         let body = to_bytes(body, 1024 * 1024).await.unwrap();
                         replies.calls.lock().unwrap().push((
-                            parts.uri.path().to_string(),
+                            parts.uri.to_string(),
                             parts
                                 .headers
                                 .get("authorization")
@@ -1485,6 +1575,170 @@ mod tests {
         assert_eq!(mock.replies.calls.lock().unwrap().len(), 2);
         assert!(!output.to_string().contains("PRIVATE_ID_MARKER"));
         assert!(daily_steps_in(&mut session, last, start).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn daily_activity_keeps_units_missing_days_and_calories_separate() -> Result<()> {
+        let start = NaiveDate::from_ymd_opt(2026, 10, 9).unwrap();
+        let civil = |date: NaiveDate| {
+            use chrono::Datelike;
+            json!({"date":{"year":date.year(),"month":date.month(),"day":date.day()}})
+        };
+        let response = |field: &str, value: Value| {
+            json!({"rollupDataPoints":[{
+                "civilStartTime":civil(start),"civilEndTime":civil(start.succ_opt().unwrap()),field:value
+            }]})
+        };
+        let temporary = Temporary::new();
+        let mock = Mock::start(vec![
+            (
+                StatusCode::OK,
+                response("distance", json!({"millimetersSum":"1500500"})),
+            ),
+            (
+                StatusCode::OK,
+                response("activeEnergyBurned", json!({"kcalSum":75.5})),
+            ),
+            (
+                StatusCode::OK,
+                response("totalCalories", json!({"kcalSum":1500.0})),
+            ),
+        ])
+        .await;
+        let mut session = GoogleSession {
+            store: temporary.store()?,
+            http: GoogleHttp::mock(&mock.base)?,
+            credentials: credentials(false),
+        };
+        let result = daily_activity_in(&mut session, start, start.succ_opt().unwrap()).await?;
+        assert_eq!(result["days"][0]["distance_meters"], 1500.5);
+        assert_eq!(result["days"][0]["active_calories_kcal"], 75.5);
+        assert_eq!(result["days"][0]["total_calories_kcal"], 1500.0);
+        assert!(result["days"][1]["distance_meters"].is_null());
+        assert!(result["days"][1]["total_calories_kcal"].is_null());
+        assert!(!result.to_string().contains("PRIVATE_ID"));
+        let calls = mock.replies.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[0].0.contains("/distance/dataPoints:dailyRollUp"));
+        assert!(calls[1]
+            .0
+            .contains("/active-energy-burned/dataPoints:dailyRollUp"));
+        assert!(calls[2]
+            .0
+            .contains("/total-calories/dataPoints:dailyRollUp"));
+        for call in calls.iter() {
+            let body: Value = serde_json::from_str(&call.2)?;
+            assert_eq!(body["windowSizeDays"], 1);
+            assert_eq!(
+                body["dataSourceFamily"],
+                "users/me/dataSourceFamilies/all-sources"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn record_reads_refresh_paginate_encode_filters_and_check_each_scope() -> Result<()> {
+        let temporary = Temporary::new();
+        let mock = Mock::start(vec![
+            (StatusCode::UNAUTHORIZED,json!({"error":{"message":"PRIVATE_SECRET"}})),
+            (StatusCode::OK,refreshed()),
+            (StatusCode::OK,json!({"dataPoints":[{"name":"PRIVATE_ID","sleep":{
+                "interval":{"startTime":"2026-10-10T17:00:00Z","endTime":"2026-10-11T01:00:00Z"},
+                "summary":{"minutesAsleep":"420"}}}],"nextPageToken":"next+/=&"})),
+            (StatusCode::OK,json!({})),
+            (StatusCode::OK,json!({"dataPoints":[{"heartRate":{"sampleTime":{"physicalTime":"2026-10-10T17:00:00Z"},"beatsPerMinute":"70"}}]})),
+        ]).await;
+        let mut credentials = credentials(false);
+        credentials.token.as_mut().unwrap().scopes = vec![
+            google_health::SLEEP_SCOPE.into(),
+            google_health::METRICS_SCOPE.into(),
+        ];
+        let mut session = GoogleSession {
+            store: temporary.store()?,
+            http: GoogleHttp::mock(&mock.base)?,
+            credentials,
+        };
+        let filter = "sleep.interval.civil_end_time >= \"2026-10-11\" AND sleep.interval.civil_end_time < \"2026-10-12\"";
+        let first = records_in(&mut session, RecordKind::Sleep, filter, None).await?;
+        assert_eq!(first["records"][0]["summary"]["minutes_asleep"], 420);
+        assert!(!first.to_string().contains("PRIVATE_ID"));
+        let second = records_in(
+            &mut session,
+            RecordKind::Sleep,
+            filter,
+            first["next_page_token"].as_str(),
+        )
+        .await?;
+        assert_eq!(second["has_more"], false);
+        let rate = records_in(
+            &mut session,
+            RecordKind::HeartRate,
+            "heart_rate.sample_time.physical_time >= \"2026-10-10T00:00:00Z\"",
+            None,
+        )
+        .await?;
+        assert_eq!(rate["records"][0]["beats_per_minute"], 70);
+        assert!(
+            records_in(&mut session, RecordKind::Exercise, "unused", None)
+                .await
+                .is_err()
+        );
+        let calls = mock.replies.calls.lock().unwrap();
+        assert_eq!(calls.len(), 5);
+        let url = reqwest::Url::parse(&format!("{}{}", mock.base, calls[3].0))?;
+        let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(query.get("filter").map(|s| s.as_ref()), Some(filter));
+        assert_eq!(query.get("pageToken").map(|s| s.as_ref()), Some("next+/=&"));
+        assert!(!query.contains_key("dataSourceFamily"));
+        assert_eq!(calls[2].1, "Bearer NEW_ACCESS_MARKER");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn record_reads_stop_after_repeated_401_or_scope_loss() -> Result<()> {
+        for lose_scope in [false, true] {
+            let temporary = Temporary::new();
+            let mut refreshed = refreshed();
+            if lose_scope {
+                refreshed["scope"] = json!(ACTIVITY_SCOPE);
+            }
+            let mock = Mock::start(vec![
+                (StatusCode::UNAUTHORIZED, json!({})),
+                (StatusCode::OK, refreshed),
+                (StatusCode::UNAUTHORIZED, json!({})),
+            ])
+            .await;
+            let mut credentials = credentials(false);
+            credentials
+                .token
+                .as_mut()
+                .unwrap()
+                .scopes
+                .push(google_health::SLEEP_SCOPE.into());
+            let mut session = GoogleSession {
+                store: temporary.store()?,
+                http: GoogleHttp::mock(&mock.base)?,
+                credentials,
+            };
+            assert!(records_in(&mut session, RecordKind::Sleep, "unused", None)
+                .await
+                .is_err());
+            assert!(records_in(&mut session, RecordKind::Sleep, "unused", None)
+                .await
+                .is_err());
+            assert_eq!(
+                mock.replies.calls.lock().unwrap().len(),
+                if lose_scope { 2 } else { 3 }
+            );
+            if !lose_scope {
+                assert_eq!(
+                    status(session.store.load()?.as_ref())["connection_state"],
+                    "needs_authorization"
+                );
+            }
+        }
         Ok(())
     }
 }
