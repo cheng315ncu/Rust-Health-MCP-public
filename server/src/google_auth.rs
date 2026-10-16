@@ -1139,6 +1139,7 @@ mod tests {
         let store = temporary.store()?;
         let checkout = temporary.0.join("build-checkout");
         fs::create_dir(&checkout)?;
+        let checkout = checkout.canonicalize()?;
         let credentials = checkout.join("credentials");
         fs::create_dir(&credentials)?;
         ensure_outside_checkout(&store.directory, &checkout)?;
