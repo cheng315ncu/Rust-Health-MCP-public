@@ -178,6 +178,19 @@ fn private_open(path: &Path, create: bool) -> Result<File> {
     bail!("protected Google credential storage currently requires a Unix platform")
 }
 
+fn ensure_outside_checkout(directory: &Path, checkout: &Path) -> Result<()> {
+    let checkout = match checkout.canonicalize() {
+        Ok(checkout) => checkout,
+        // Installed release binaries need not retain their build machine's checkout.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("cannot resolve source checkout directory"),
+    };
+    if directory.starts_with(checkout) {
+        bail!("Google credentials and reports must be outside this repository");
+    }
+    Ok(())
+}
+
 impl CredentialStore {
     fn open(directory: PathBuf) -> Result<Self> {
         #[cfg(unix)]
@@ -198,10 +211,7 @@ impl CredentialStore {
         let directory = directory
             .canonicalize()
             .context("cannot resolve Google state directory")?;
-        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize()?;
-        if directory.starts_with(checkout) {
-            bail!("Google credentials and reports must be outside this repository");
-        }
+        ensure_outside_checkout(&directory, Path::new(env!("CARGO_MANIFEST_DIR")))?;
         let lock = private_open(&directory.join("credentials.lock"), true)?;
         lock.try_lock()
             .context("another Google command owns credentials; wait for it to finish")?;
@@ -1108,6 +1118,36 @@ mod tests {
             assert!(!output.contains(private));
         }
         assert!(output.contains("\"access_token_expired\":true"));
+    }
+
+    #[test]
+    fn credential_directory_check_allows_missing_build_checkout() -> Result<()> {
+        let temporary = Temporary::new();
+        let store = temporary.store()?;
+        let checkout = temporary.0.join("build-checkout");
+        assert!(!checkout.try_exists()?);
+        ensure_outside_checkout(&store.directory, &checkout)?;
+        assert!(store.load()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn credential_directory_check_rejects_checkout_and_symlinks_into_it() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let temporary = Temporary::new();
+        let store = temporary.store()?;
+        let checkout = temporary.0.join("build-checkout");
+        fs::create_dir(&checkout)?;
+        let credentials = checkout.join("credentials");
+        fs::create_dir(&credentials)?;
+        ensure_outside_checkout(&store.directory, &checkout)?;
+        assert!(ensure_outside_checkout(&checkout, &checkout).is_err());
+        assert!(ensure_outside_checkout(&credentials, &checkout).is_err());
+        let linked_checkout = temporary.0.join("linked-checkout");
+        symlink(&checkout, &linked_checkout)?;
+        assert!(ensure_outside_checkout(&credentials, &linked_checkout).is_err());
+        Ok(())
     }
 
     #[test]
