@@ -80,6 +80,13 @@ impl DailyMetric {
             Self::TotalCalories => ("totalCalories", "kcalSum"),
         }
     }
+
+    pub(crate) fn max_window_days(self) -> i64 {
+        match self {
+            Self::TotalCalories => 14,
+            Self::Steps | Self::Distance | Self::ActiveCalories => 90,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -196,8 +203,14 @@ pub(crate) struct GoogleHttp {
 
 impl GoogleHttp {
     pub(crate) fn new() -> Result<Self> {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
         Ok(Self {
             client: Client::builder()
+                .default_headers(headers)
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(30))
                 .connect_timeout(Duration::from_secs(10))
@@ -322,8 +335,8 @@ impl GoogleHttp {
     ) -> std::result::Result<Vec<u8>, ApiError> {
         match query {
             HealthQuery::Daily(metric, start, end, family) => {
-                let body =
-                    rollup_request(*start, *end, *family).map_err(|_| ApiError::InvalidRequest)?;
+                let body = rollup_request(*metric, *start, *end, *family)
+                    .map_err(|_| ApiError::InvalidRequest)?;
                 let url = format!(
                     "{}/users/me/dataTypes/{}/dataPoints:dailyRollUp",
                     self.api_url,
@@ -367,9 +380,15 @@ fn civil(date: NaiveDate) -> Value {
            "time": {"hours": 0, "minutes": 0, "seconds": 0, "nanos": 0}})
 }
 
-fn rollup_request(start: NaiveDate, end: NaiveDate, family: SourceFamily) -> Result<Value> {
-    if end <= start || (end - start).num_days() > 14 {
-        bail!("probe range must contain 1 to 14 completed civil days");
+fn rollup_request(
+    metric: DailyMetric,
+    start: NaiveDate,
+    end: NaiveDate,
+    family: SourceFamily,
+) -> Result<Value> {
+    let max_days = metric.max_window_days();
+    if end <= start || (end - start).num_days() > max_days {
+        bail!("rollup range must contain 1 to {max_days} civil days");
     }
     Ok(
         json!({"range": {"start": civil(start), "end": civil(end)}, "windowSizeDays": 1,
@@ -513,11 +532,26 @@ mod tests {
         assert_eq!(days[0].steps, Some(1234));
         assert_eq!(days[1].presence, "true_zero");
         assert_eq!(days[2].steps, None);
-        let request = rollup_request(start, end, SourceFamily::AllSources)?;
+        let request = rollup_request(DailyMetric::Steps, start, end, SourceFamily::AllSources)?;
         assert_eq!(request["range"]["end"]["date"]["day"], 3);
         assert!(rollup_request(
+            DailyMetric::TotalCalories,
             start,
             start + chrono::Duration::days(15),
+            SourceFamily::AllSources
+        )
+        .is_err());
+        assert!(rollup_request(
+            DailyMetric::Steps,
+            start,
+            start + chrono::Duration::days(90),
+            SourceFamily::AllSources
+        )
+        .is_ok());
+        assert!(rollup_request(
+            DailyMetric::Steps,
+            start,
+            start + chrono::Duration::days(91),
             SourceFamily::AllSources
         )
         .is_err());

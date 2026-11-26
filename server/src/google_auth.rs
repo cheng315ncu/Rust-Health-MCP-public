@@ -29,7 +29,7 @@ use tokio::sync::oneshot;
 
 use crate::google_health::{
     self, ApiError, DailyMetric, DaySteps, GoogleHttp, HealthQuery, RecordKind, SourceFamily,
-    ACTIVITY_SCOPE, PROBE_TYPES, SCOPES,
+    ACTIVITY_SCOPE, METRICS_SCOPE, PROBE_TYPES, SCOPES, SLEEP_SCOPE,
 };
 
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -512,12 +512,23 @@ impl GoogleSession {
 fn status(credentials: Option<&Credentials>) -> Value {
     match credentials {
         None => {
-            json!({"configured":false,"connection_state":"not_configured","activity_scope_granted":false})
+            json!({"configured":false,"connection_state":"not_configured","activity_scope_granted":false,
+                "sleep_scope_granted":false,"health_metrics_scope_granted":false})
         }
         Some(c) => {
+            let has_scope = |scope: &str| {
+                !matches!(
+                    c.state,
+                    ConnectionState::NeedsAuthorization | ConnectionState::Disconnected
+                ) && c
+                    .token
+                    .as_ref()
+                    .is_some_and(|t| t.scopes.iter().any(|s| s == scope))
+            };
             json!({"configured":true,"connection_state":c.state,"identity_last_verified_at":c.verified_at,
-            "status_is_cached":true,"activity_scope_granted":!matches!(c.state, ConnectionState::NeedsAuthorization | ConnectionState::Disconnected)
-                && c.token.as_ref().is_some_and(|t| t.scopes.iter().any(|s| s == ACTIVITY_SCOPE)),
+            "status_is_cached":true,"activity_scope_granted":has_scope(ACTIVITY_SCOPE),
+            "sleep_scope_granted":has_scope(SLEEP_SCOPE),
+            "health_metrics_scope_granted":has_scope(METRICS_SCOPE),
             "access_token_expired":c.token.as_ref().map(|t| t.expires_at <= Utc::now().timestamp()),
             "refresh_token_present":c.token.as_ref().is_some_and(|t| t.refresh_token.is_some()),
             "remote_revocation_pending":c.state == ConnectionState::Disconnected && c.token.is_some()})
@@ -722,6 +733,7 @@ fn authorization_url(
     let mut request = client
         .authorize_url(CsrfToken::new_random)
         .add_scopes(SCOPES.iter().map(|s| Scope::new((*s).into())))
+        .add_extra_param("access_type", "offline")
         .set_pkce_challenge(challenge);
     if reconsent {
         request = request.add_extra_param("prompt", "consent");
@@ -835,7 +847,7 @@ pub(crate) async fn run(command: GoogleCommand) -> Result<()> {
     Ok(())
 }
 
-/// Most days one `daily` call may read; each 14-day window is one request.
+/// Most days one `daily` call may read; chunked by each metric's rollup limit.
 const MAX_DAILY_DAYS: i64 = 92;
 
 /// Sanitized cached state for the MCP `status` tool; no network access.
@@ -863,7 +875,8 @@ async fn daily_steps_in(
     let mut days = Vec::new();
     let mut cursor = start;
     while cursor < end {
-        let window_end = (cursor + chrono::Duration::days(14)).min(end);
+        let window_end =
+            (cursor + chrono::Duration::days(DailyMetric::Steps.max_window_days())).min(end);
         for day in session
             .steps(cursor, window_end, SourceFamily::AllSources)
             .await?
@@ -911,14 +924,14 @@ async fn daily_activity_in(
         let date = start + chrono::Duration::days(offset);
         json!({"date":date,"distance_meters":null,"active_calories_kcal":null,"total_calories_kcal":null,"complete":date < today})
     }).collect();
-    let mut cursor = start;
-    while cursor < end {
-        let window_end = (cursor + chrono::Duration::days(14)).min(end);
-        for (metric, field) in [
-            (DailyMetric::Distance, "distance_meters"),
-            (DailyMetric::ActiveCalories, "active_calories_kcal"),
-            (DailyMetric::TotalCalories, "total_calories_kcal"),
-        ] {
+    for (metric, field) in [
+        (DailyMetric::Distance, "distance_meters"),
+        (DailyMetric::ActiveCalories, "active_calories_kcal"),
+        (DailyMetric::TotalCalories, "total_calories_kcal"),
+    ] {
+        let mut cursor = start;
+        while cursor < end {
+            let window_end = (cursor + chrono::Duration::days(metric.max_window_days())).min(end);
             let bytes = session
                 .read(&HealthQuery::Daily(
                     metric,
@@ -932,8 +945,8 @@ async fn daily_activity_in(
             for (index, value) in values.into_iter().enumerate() {
                 days[offset + index][field] = json!(value);
             }
+            cursor = window_end;
         }
-        cursor = window_end;
     }
     Ok(json!({"source":"google-health","source_family":"all-sources","days":days}))
 }
@@ -1108,7 +1121,8 @@ mod tests {
 
     #[test]
     fn public_status_does_not_contain_credentials_or_identity() {
-        let output = status(Some(&credentials(true))).to_string();
+        let value = status(Some(&credentials(true)));
+        let output = value.to_string();
         for private in [
             "CLIENT_SECRET_MARKER",
             "ACCESS_SECRET_MARKER",
@@ -1117,7 +1131,12 @@ mod tests {
         ] {
             assert!(!output.contains(private));
         }
-        assert!(output.contains("\"access_token_expired\":true"));
+        assert_eq!(value["access_token_expired"], true);
+        assert_eq!(value["activity_scope_granted"], true);
+        assert_eq!(value["sleep_scope_granted"], false);
+        assert_eq!(value["health_metrics_scope_granted"], false);
+        assert_eq!(status(None)["sleep_scope_granted"], false);
+        assert_eq!(status(None)["health_metrics_scope_granted"], false);
     }
 
     #[test]
@@ -1184,12 +1203,13 @@ mod tests {
     }
 
     #[test]
-    fn authorization_uses_only_activity_scope_and_pkce_s256() -> Result<()> {
+    fn authorization_uses_read_scopes_offline_and_pkce_s256() -> Result<()> {
         let (url, state, verifier) =
             authorization_url("synthetic-client", "http://127.0.0.1:12345/", false)?;
         let url = reqwest::Url::parse(&url)?;
         let params: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
         assert_eq!(params["scope"], SCOPES.join(" "));
+        assert_eq!(params["access_type"], "offline");
         assert_eq!(params["code_challenge_method"], "S256");
         assert_eq!(params["state"], *state.secret());
         assert!(!params.contains_key("prompt"));
@@ -1578,7 +1598,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daily_splits_into_14_day_windows_and_keeps_unknown_null() -> Result<()> {
+    async fn daily_splits_into_90_day_windows_and_keeps_unknown_null() -> Result<()> {
         let temporary = Temporary::new();
         let mock = Mock::start(vec![
             (StatusCode::OK, serde_json::from_str(STEPS_JSON)?),
@@ -1590,15 +1610,15 @@ mod tests {
             http: GoogleHttp::mock(&mock.base)?,
             credentials: credentials(false),
         };
-        // Two windows: [09-25, 10-09) carries STEPS_JSON, [10-09, 10-15) is empty.
-        let start = NaiveDate::from_ymd_opt(2026, 9, 25).unwrap();
+        // Two windows: [07-16, 10-14) carries STEPS_JSON, [10-14, 10-15) is empty.
+        let start = NaiveDate::from_ymd_opt(2026, 7, 16).unwrap();
         let last = NaiveDate::from_ymd_opt(2026, 10, 14).unwrap();
         let output = daily_steps_in(&mut session, start, last).await?;
         let days = output["days"].as_array().unwrap();
-        assert_eq!(days.len(), 20);
-        assert_eq!(days[12]["steps"], 1000);
-        assert_eq!(days[13]["presence"], "true_zero");
-        assert_eq!(days[19]["steps"], Value::Null);
+        assert_eq!(days.len(), 91);
+        assert_eq!(days[83]["steps"], 1000);
+        assert_eq!(days[84]["presence"], "true_zero");
+        assert_eq!(days[90]["steps"], Value::Null);
         assert_eq!(mock.replies.calls.lock().unwrap().len(), 2);
         assert!(!output.to_string().contains("PRIVATE_ID_MARKER"));
         assert!(daily_steps_in(&mut session, last, start).await.is_err());
@@ -1645,23 +1665,32 @@ mod tests {
         assert!(result["days"][1]["distance_meters"].is_null());
         assert!(result["days"][1]["total_calories_kcal"].is_null());
         assert!(!result.to_string().contains("PRIVATE_ID"));
-        let calls = mock.replies.calls.lock().unwrap();
-        assert_eq!(calls.len(), 3);
-        assert!(calls[0].0.contains("/distance/dataPoints:dailyRollUp"));
-        assert!(calls[1]
-            .0
-            .contains("/active-energy-burned/dataPoints:dailyRollUp"));
-        assert!(calls[2]
-            .0
-            .contains("/total-calories/dataPoints:dailyRollUp"));
-        for call in calls.iter() {
-            let body: Value = serde_json::from_str(&call.2)?;
-            assert_eq!(body["windowSizeDays"], 1);
-            assert_eq!(
-                body["dataSourceFamily"],
-                "users/me/dataSourceFamilies/all-sources"
-            );
+        {
+            let calls = mock.replies.calls.lock().unwrap();
+            assert_eq!(calls.len(), 3);
+            assert!(calls[0].0.contains("/distance/dataPoints:dailyRollUp"));
+            assert!(calls[1]
+                .0
+                .contains("/active-energy-burned/dataPoints:dailyRollUp"));
+            assert!(calls[2]
+                .0
+                .contains("/total-calories/dataPoints:dailyRollUp"));
+            for call in calls.iter() {
+                let body: Value = serde_json::from_str(&call.2)?;
+                assert_eq!(body["windowSizeDays"], 1);
+                assert_eq!(
+                    body["dataSourceFamily"],
+                    "users/me/dataSourceFamilies/all-sources"
+                );
+            }
         }
+        // 20-day range: 1 call each for distance/active-energy-burned (90d cap), 2 for total-calories (14d cap).
+        let window_mock = Mock::start(vec![(StatusCode::OK, json!({})); 4]).await;
+        session.http = GoogleHttp::mock(&window_mock.base)?;
+        let twenty =
+            daily_activity_in(&mut session, start, start + chrono::Duration::days(19)).await?;
+        assert_eq!(twenty["days"].as_array().unwrap().len(), 20);
+        assert_eq!(window_mock.replies.calls.lock().unwrap().len(), 4);
         Ok(())
     }
 
