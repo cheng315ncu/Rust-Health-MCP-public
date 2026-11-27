@@ -3,14 +3,14 @@
 use std::{collections::BTreeMap, fmt, time::Duration};
 
 use anyhow::{bail, Context, Result};
-use chrono::{DateTime, Datelike, NaiveDate};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use clap::ValueEnum;
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 
 mod data;
-pub(crate) use data::{parse_activity, parse_records};
+pub(crate) use data::{parse_activity, parse_daily_heart_rate, parse_records};
 
 pub(crate) const ACTIVITY_SCOPE: &str =
     "https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly";
@@ -20,8 +20,7 @@ pub(crate) const METRICS_SCOPE: &str =
 /// Requested together so one consent covers steps, sleep and daily heart metrics.
 pub(crate) const SCOPES: [&str; 3] = [ACTIVITY_SCOPE, SLEEP_SCOPE, METRICS_SCOPE];
 /// Probed for availability; a parser follows once a real response is seen.
-/// As of 2026-10-16 only `sleep` and `daily-oxygen-saturation` had points.
-pub(crate) const PROBE_TYPES: [&str; 8] = [
+pub(crate) const PROBE_TYPES: [&str; 15] = [
     "sleep",
     "daily-resting-heart-rate",
     "daily-heart-rate-variability",
@@ -30,6 +29,13 @@ pub(crate) const PROBE_TYPES: [&str; 8] = [
     "oxygen-saturation",
     "daily-respiratory-rate",
     "respiratory-rate-sleep-summary",
+    "weight",
+    "height",
+    "body-fat",
+    "active-minutes",
+    "active-zone-minutes",
+    "blood-pressure",
+    "vo2-max",
 ];
 pub(crate) const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub(crate) const REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
@@ -60,6 +66,7 @@ pub(crate) enum DailyMetric {
     Distance,
     ActiveCalories,
     TotalCalories,
+    HeartRate,
 }
 
 impl DailyMetric {
@@ -69,6 +76,7 @@ impl DailyMetric {
             Self::Distance => "distance",
             Self::ActiveCalories => "active-energy-burned",
             Self::TotalCalories => "total-calories",
+            Self::HeartRate => "heart-rate",
         }
     }
 
@@ -78,13 +86,23 @@ impl DailyMetric {
             Self::Distance => ("distance", "millimetersSum"),
             Self::ActiveCalories => ("activeEnergyBurned", "kcalSum"),
             Self::TotalCalories => ("totalCalories", "kcalSum"),
+            Self::HeartRate => ("heartRate", ""),
         }
     }
 
     pub(crate) fn max_window_days(self) -> i64 {
         match self {
-            Self::TotalCalories => 14,
+            Self::TotalCalories | Self::HeartRate => 14,
             Self::Steps | Self::Distance | Self::ActiveCalories => 90,
+        }
+    }
+
+    pub(crate) fn scope(self) -> &'static str {
+        match self {
+            Self::HeartRate => METRICS_SCOPE,
+            Self::Steps | Self::Distance | Self::ActiveCalories | Self::TotalCalories => {
+                ACTIVITY_SCOPE
+            }
         }
     }
 }
@@ -95,6 +113,9 @@ pub(crate) enum RecordKind {
     Exercise,
     HeartRate,
     DailyOxygenSaturation,
+    Weight,
+    Height,
+    BodyFat,
 }
 
 impl RecordKind {
@@ -104,6 +125,9 @@ impl RecordKind {
             Self::Exercise => "exercise",
             Self::HeartRate => "heart-rate",
             Self::DailyOxygenSaturation => "daily-oxygen-saturation",
+            Self::Weight => "weight",
+            Self::Height => "height",
+            Self::BodyFat => "body-fat",
         }
     }
 
@@ -113,6 +137,9 @@ impl RecordKind {
             Self::Exercise => "exercise",
             Self::HeartRate => "heartRate",
             Self::DailyOxygenSaturation => "dailyOxygenSaturation",
+            Self::Weight => "weight",
+            Self::Height => "height",
+            Self::BodyFat => "bodyFat",
         }
     }
 
@@ -120,21 +147,30 @@ impl RecordKind {
         match self {
             Self::Sleep => SLEEP_SCOPE,
             Self::Exercise => ACTIVITY_SCOPE,
-            Self::HeartRate | Self::DailyOxygenSaturation => METRICS_SCOPE,
+            Self::HeartRate
+            | Self::DailyOxygenSaturation
+            | Self::Weight
+            | Self::Height
+            | Self::BodyFat => METRICS_SCOPE,
         }
     }
 }
 
 pub(crate) enum HealthQuery<'a> {
     Daily(DailyMetric, NaiveDate, NaiveDate, SourceFamily),
-    Records(RecordKind, &'a str, Option<&'a str>),
+    Records {
+        kind: RecordKind,
+        filter: &'a str,
+        page_token: Option<&'a str>,
+        reconciled: bool,
+    },
 }
 
 impl HealthQuery<'_> {
     pub(crate) fn scope(&self) -> &'static str {
         match self {
-            Self::Daily(..) => ACTIVITY_SCOPE,
-            Self::Records(kind, ..) => kind.scope(),
+            Self::Daily(metric, ..) => metric.scope(),
+            Self::Records { kind, .. } => kind.scope(),
         }
     }
 }
@@ -256,7 +292,7 @@ impl GoogleHttp {
                             .headers()
                             .get("retry-after")
                             .and_then(|s| s.to_str().ok())
-                            .and_then(|s| s.parse::<u64>().ok());
+                            .and_then(|s| parse_retry_after(s, Utc::now()));
                         let body = async {
                             let mut body = Vec::new();
                             while let Some(chunk) =
@@ -348,9 +384,19 @@ impl GoogleHttp {
                 )
                 .await
             }
-            HealthQuery::Records(kind, filter, page_token) => {
+            HealthQuery::Records {
+                kind,
+                filter,
+                page_token,
+                reconciled,
+            } => {
+                let endpoint = if *reconciled {
+                    "dataPoints:reconcile"
+                } else {
+                    "dataPoints"
+                };
                 let url = format!(
-                    "{}/users/me/dataTypes/{}/dataPoints",
+                    "{}/users/me/dataTypes/{}/{endpoint}",
                     self.api_url,
                     kind.data_type()
                 );
@@ -363,16 +409,30 @@ impl GoogleHttp {
                 url.query_pairs_mut()
                     .append_pair("pageSize", page_size)
                     .append_pair("filter", filter);
+                if *reconciled {
+                    url.query_pairs_mut().append_pair(
+                        "dataSourceFamily",
+                        "users/me/dataSourceFamilies/all-sources",
+                    );
+                }
                 if let Some(token) = page_token {
                     url.query_pairs_mut().append_pair("pageToken", token);
                 }
-                // Sleep listing rejects an explicit dataSourceFamily. The default
-                // includes all available sources and must not be labeled Xiaomi.
+                // `list` on sleep rejects an explicit dataSourceFamily; `reconcile` uses all-sources.
                 self.send(|| self.client.get(url.clone()).bearer_auth(token), true)
                     .await
             }
         }
     }
+}
+
+fn parse_retry_after(value: &str, now: DateTime<Utc>) -> Option<u64> {
+    let trimmed = value.trim();
+    if let Ok(seconds) = trimmed.parse::<u64>() {
+        return Some(seconds);
+    }
+    let date = DateTime::parse_from_rfc2822(trimmed).ok()?;
+    Some(u64::try_from(date.timestamp().saturating_sub(now.timestamp())).unwrap_or(0))
 }
 
 fn civil(date: NaiveDate) -> Value {
@@ -555,6 +615,21 @@ mod tests {
             SourceFamily::AllSources
         )
         .is_err());
+        assert!(rollup_request(
+            DailyMetric::HeartRate,
+            start,
+            start + chrono::Duration::days(14),
+            SourceFamily::AllSources
+        )
+        .is_ok());
+        assert!(rollup_request(
+            DailyMetric::HeartRate,
+            start,
+            start + chrono::Duration::days(15),
+            SourceFamily::AllSources
+        )
+        .is_err());
+        assert_eq!(DailyMetric::HeartRate.scope(), METRICS_SCOPE);
         Ok(())
     }
 
@@ -624,5 +699,22 @@ mod tests {
             ),
             ApiError::InvalidGrant
         );
+    }
+
+    #[test]
+    fn retry_after_parses_seconds_and_http_dates() {
+        let now = DateTime::parse_from_rfc3339("2026-11-27T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(parse_retry_after(" 12 ", now), Some(12));
+        assert_eq!(
+            parse_retry_after("Fri, 27 Nov 2026 12:00:25 GMT", now),
+            Some(25)
+        );
+        assert_eq!(
+            parse_retry_after("Fri, 27 Nov 2026 11:59:50 GMT", now),
+            Some(0)
+        );
+        assert_eq!(parse_retry_after("not-a-date", now), None);
     }
 }

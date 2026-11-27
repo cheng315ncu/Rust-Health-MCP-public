@@ -178,6 +178,28 @@ struct SampleTime {
     utc_offset: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WeightRecord {
+    sample_time: SampleTime,
+    weight_grams: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HeightRecord {
+    sample_time: SampleTime,
+    #[serde(default, deserialize_with = "optional_count")]
+    height_millimeters: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BodyFatRecord {
+    sample_time: SampleTime,
+    percentage: f64,
+}
+
 pub(crate) fn parse_records(
     bytes: &[u8],
     kind: RecordKind,
@@ -256,12 +278,85 @@ fn parse_records_inner(bytes: &[u8], kind: RecordKind) -> Result<Value> {
             RecordKind::DailyOxygenSaturation => {
                 serde_json::from_value::<DailyOxygenSaturation>(payload)?.project()?
             }
+            RecordKind::Weight => {
+                let weight: WeightRecord = serde_json::from_value(payload)?;
+                DateTime::parse_from_rfc3339(&weight.sample_time.physical_time)?;
+                if !(weight.weight_grams > 0.0 && weight.weight_grams <= 1_000_000.0) {
+                    bail!("invalid weight");
+                }
+                json!({"sample_time": weight.sample_time, "weight_kg": weight.weight_grams / 1000.0})
+            }
+            RecordKind::Height => {
+                let height: HeightRecord = serde_json::from_value(payload)?;
+                DateTime::parse_from_rfc3339(&height.sample_time.physical_time)?;
+                let mm = height
+                    .height_millimeters
+                    .filter(|mm| (1..=3000).contains(mm))
+                    .context("missing or invalid height")?;
+                json!({"sample_time": height.sample_time, "height_cm": mm as f64 / 10.0})
+            }
+            RecordKind::BodyFat => {
+                let body_fat: BodyFatRecord = serde_json::from_value(payload)?;
+                DateTime::parse_from_rfc3339(&body_fat.sample_time.physical_time)?;
+                if !body_fat.percentage.is_finite() || !(0.0..=100.0).contains(&body_fat.percentage)
+                {
+                    bail!("invalid body fat percentage");
+                }
+                json!({"sample_time": body_fat.sample_time, "body_fat_percent": body_fat.percentage})
+            }
         };
         records.push(record);
     }
     let next = response.next_page_token.filter(|t| !t.is_empty());
     Ok(json!({"source":"google-health", "records":records,
         "has_more":next.is_some(), "next_page_token":next}))
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct DayHeartRate {
+    pub(crate) date: NaiveDate,
+    pub(crate) avg_bpm: Option<f64>,
+    pub(crate) min_bpm: Option<f64>,
+    pub(crate) max_bpm: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HeartRateRollupValue {
+    beats_per_minute_avg: Option<f64>,
+    beats_per_minute_min: Option<f64>,
+    beats_per_minute_max: Option<f64>,
+}
+
+fn parse_rollup_map(
+    bytes: &[u8],
+    start: NaiveDate,
+    end: NaiveDate,
+) -> Result<BTreeMap<NaiveDate, Value>> {
+    let response: Value = GoogleHttp::decode(bytes)?;
+    let points = response
+        .get("rollupDataPoints")
+        .cloned()
+        .unwrap_or(json!([]));
+    let points = points.as_array().context("invalid daily rollup")?;
+    if !response.is_object() || response.get("nextPageToken").is_some_and(|v| v != "") {
+        bail!("incomplete daily rollup");
+    }
+    let mut days = BTreeMap::new();
+    for point in points {
+        let civil_start: CivilTime = serde_json::from_value(point["civilStartTime"].clone())?;
+        let civil_end: CivilTime = serde_json::from_value(point["civilEndTime"].clone())?;
+        let date = civil_start.midnight_date()?;
+        if date < start
+            || date >= end
+            || date.succ_opt() != Some(civil_end.midnight_date()?)
+            || days.contains_key(&date)
+        {
+            bail!("invalid or duplicate daily bucket");
+        }
+        days.insert(date, point.clone());
+    }
+    Ok(days)
 }
 
 /// Return daily values in meters or kcal, preserving absent buckets as null.
@@ -280,28 +375,10 @@ fn parse_activity_inner(
     start: NaiveDate,
     end: NaiveDate,
 ) -> Result<Vec<Option<f64>>> {
-    let response: Value = GoogleHttp::decode(bytes)?;
-    let points = response
-        .get("rollupDataPoints")
-        .cloned()
-        .unwrap_or(json!([]));
-    let points = points.as_array().context("invalid daily rollup")?;
-    if !response.is_object() || response.get("nextPageToken").is_some_and(|v| v != "") {
-        bail!("incomplete daily rollup");
-    }
     let (field, sum_field) = metric.wire_field();
+    let mut points = parse_rollup_map(bytes, start, end)?;
     let mut days = BTreeMap::new();
-    for point in points {
-        let civil_start: CivilTime = serde_json::from_value(point["civilStartTime"].clone())?;
-        let civil_end: CivilTime = serde_json::from_value(point["civilEndTime"].clone())?;
-        let date = civil_start.midnight_date()?;
-        if date < start
-            || date >= end
-            || date.succ_opt() != Some(civil_end.midnight_date()?)
-            || days.contains_key(&date)
-        {
-            bail!("invalid or duplicate daily bucket");
-        }
+    for (date, point) in points.iter_mut() {
         let value = match point.get(field) {
             None => None,
             Some(payload) => {
@@ -326,7 +403,7 @@ fn parse_activity_inner(
                 Some(value)
             }
         };
-        days.insert(date, value);
+        days.insert(*date, value);
     }
     Ok((0..(end - start).num_days())
         .map(|day| {
@@ -334,6 +411,59 @@ fn parse_activity_inner(
                 .flatten()
         })
         .collect())
+}
+
+pub(crate) fn parse_daily_heart_rate(
+    bytes: &[u8],
+    start: NaiveDate,
+    end: NaiveDate,
+) -> std::result::Result<Vec<DayHeartRate>, ApiError> {
+    parse_daily_heart_rate_inner(bytes, start, end).map_err(|_| ApiError::InvalidResponse)
+}
+
+fn parse_daily_heart_rate_inner(
+    bytes: &[u8],
+    start: NaiveDate,
+    end: NaiveDate,
+) -> Result<Vec<DayHeartRate>> {
+    let mut points = parse_rollup_map(bytes, start, end)?;
+    let mut rows = Vec::new();
+    for day in 0..(end - start).num_days() {
+        let date = start + chrono::Duration::days(day);
+        let (avg_bpm, min_bpm, max_bpm) = match points
+            .remove(&date)
+            .and_then(|mut p| p.get_mut("heartRate").map(Value::take))
+        {
+            None => (None, None, None),
+            Some(payload) => {
+                let hr: HeartRateRollupValue = serde_json::from_value(payload)?;
+                // Protobuf JSON omits default 0 doubles, so an empty object or a
+                // 0 means "no data that day", not a malformed response.
+                let valid = |v: Option<f64>| match v {
+                    None | Some(0.0) => Ok(None),
+                    Some(n) if n.is_finite() && n > 0.0 => Ok(Some(n)),
+                    Some(_) => Err(anyhow::anyhow!("invalid heart rate rollup")),
+                };
+                let avg = valid(hr.beats_per_minute_avg)?;
+                let min = valid(hr.beats_per_minute_min)?;
+                let max = valid(hr.beats_per_minute_max)?;
+                if min.zip(avg).is_some_and(|(lo, a)| lo > a)
+                    || max.zip(avg).is_some_and(|(hi, a)| hi < a)
+                    || min.zip(max).is_some_and(|(lo, hi)| lo > hi)
+                {
+                    bail!("inconsistent heart rate bounds");
+                }
+                (avg, min, max)
+            }
+        };
+        rows.push(DayHeartRate {
+            date,
+            avg_bpm,
+            min_bpm,
+            max_bpm,
+        });
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -471,6 +601,9 @@ mod tests {
             RecordKind::Exercise,
             RecordKind::HeartRate,
             RecordKind::DailyOxygenSaturation,
+            RecordKind::Weight,
+            RecordKind::Height,
+            RecordKind::BodyFat,
         ] {
             let empty = parse_records(br#"{"nextPageToken":""}"#, kind).unwrap();
             assert_eq!(empty["records"], json!([]));
@@ -560,5 +693,121 @@ mod tests {
             end
         )
         .is_err());
+    }
+
+    #[test]
+    fn daily_heart_rate_preserves_missing_days_and_rejects_invalid_bounds() {
+        let start = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        let end = start + chrono::Duration::days(2);
+        let body = json!({"rollupDataPoints":[
+            {"civilStartTime":civil(start),"civilEndTime":civil(start.succ_opt().unwrap()),
+             "heartRate":{"beatsPerMinuteAvg":72.4,"beatsPerMinuteMin":51.0,"beatsPerMinuteMax":134.0}}
+        ]});
+        let rows = parse_daily_heart_rate(&serde_json::to_vec(&body).unwrap(), start, end).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].avg_bpm, Some(72.4));
+        assert_eq!(rows[0].min_bpm, Some(51.0));
+        assert_eq!(rows[0].max_bpm, Some(134.0));
+        assert_eq!(rows[1].avg_bpm, None);
+        assert_eq!(rows[1].min_bpm, None);
+        assert_eq!(rows[1].max_bpm, None);
+
+        // Omitted or zero protobuf defaults mean "no data", not a bad window.
+        for empty in [
+            json!({}),
+            json!({"beatsPerMinuteAvg":0,"beatsPerMinuteMin":0,"beatsPerMinuteMax":0}),
+        ] {
+            let body = json!({"rollupDataPoints":[
+                {"civilStartTime":civil(start),"civilEndTime":civil(start.succ_opt().unwrap()),"heartRate":empty}
+            ]});
+            let rows =
+                parse_daily_heart_rate(&serde_json::to_vec(&body).unwrap(), start, end).unwrap();
+            assert_eq!(
+                (rows[0].avg_bpm, rows[0].min_bpm, rows[0].max_bpm),
+                (None, None, None)
+            );
+        }
+
+        for bad in [
+            json!({"beatsPerMinuteAvg":-1,"beatsPerMinuteMin":50,"beatsPerMinuteMax":100}),
+            json!({"beatsPerMinuteAvg":70,"beatsPerMinuteMin":75,"beatsPerMinuteMax":100}),
+            json!({"beatsPerMinuteAvg":70,"beatsPerMinuteMin":50,"beatsPerMinuteMax":65}),
+        ] {
+            let invalid = json!({"rollupDataPoints":[
+                {"civilStartTime":civil(start),"civilEndTime":civil(start.succ_opt().unwrap()),"heartRate":bad}
+            ]});
+            assert_eq!(
+                parse_daily_heart_rate(&serde_json::to_vec(&invalid).unwrap(), start, end)
+                    .unwrap_err(),
+                ApiError::InvalidResponse
+            );
+        }
+    }
+
+    #[test]
+    fn body_records_convert_units_strip_notes_and_reject_out_of_range() {
+        let sample = json!({"physicalTime":"2026-11-26T08:00:00Z","utcOffset":"28800s"});
+        let weight = parse_records(
+            &page(
+                "weight",
+                json!({"sampleTime":sample,"weightGrams":71500,"notes":"PRIVATE_NOTE"}),
+            ),
+            RecordKind::Weight,
+        )
+        .unwrap();
+        assert_eq!(weight["records"][0]["weight_kg"], 71.5);
+        assert!(!weight.to_string().contains("PRIVATE"));
+
+        let height = parse_records(
+            &page(
+                "height",
+                json!({"sampleTime":sample,"heightMillimeters":"1755"}),
+            ),
+            RecordKind::Height,
+        )
+        .unwrap();
+        assert_eq!(height["records"][0]["height_cm"], 175.5);
+
+        let body_fat = parse_records(
+            &page("bodyFat", json!({"sampleTime":sample,"percentage":18.4})),
+            RecordKind::BodyFat,
+        )
+        .unwrap();
+        assert_eq!(body_fat["records"][0]["body_fat_percent"], 18.4);
+
+        assert_eq!(
+            parse_records(
+                &page(
+                    "weight",
+                    json!({"sampleTime":sample,"weightGrams":1_000_001})
+                ),
+                RecordKind::Weight
+            ),
+            Err(ApiError::InvalidResponse)
+        );
+        assert_eq!(
+            parse_records(
+                &page("weight", json!({"sampleTime":sample,"weightGrams":0})),
+                RecordKind::Weight
+            ),
+            Err(ApiError::InvalidResponse)
+        );
+        assert_eq!(
+            parse_records(
+                &page(
+                    "height",
+                    json!({"sampleTime":sample,"heightMillimeters":"3001"})
+                ),
+                RecordKind::Height
+            ),
+            Err(ApiError::InvalidResponse)
+        );
+        assert_eq!(
+            parse_records(
+                &page("bodyFat", json!({"sampleTime":sample,"percentage":100.5})),
+                RecordKind::BodyFat
+            ),
+            Err(ApiError::InvalidResponse)
+        );
     }
 }

@@ -147,6 +147,8 @@ struct Credentials {
     state: ConnectionState,
     health_user_id: Option<String>,
     verified_at: Option<i64>,
+    #[serde(default)]
+    authorized_at: Option<i64>,
 }
 
 /// OS lock covers refresh, auth, report writes and disconnect across processes.
@@ -271,7 +273,7 @@ impl CredentialStore {
 
 struct GoogleSession {
     store: CredentialStore,
-    http: GoogleHttp,
+    http: Arc<GoogleHttp>,
     credentials: Credentials,
 }
 
@@ -488,6 +490,7 @@ impl GoogleSession {
         self.credentials.state = ConnectionState::Disconnected;
         self.credentials.health_user_id = None;
         self.credentials.verified_at = None;
+        self.credentials.authorized_at = None;
         // Persist disabled state before network access. A failed revoke can be
         // retried by disconnect, but status/probe can no longer refresh/read.
         self.store.save(&self.credentials)?;
@@ -525,12 +528,21 @@ fn status(credentials: Option<&Credentials>) -> Value {
                     .as_ref()
                     .is_some_and(|t| t.scopes.iter().any(|s| s == scope))
             };
+            let refresh_token_age_days = c
+                .token
+                .as_ref()
+                .filter(|t| t.refresh_token.is_some())
+                .and(c.authorized_at)
+                .map(|at| (Utc::now().timestamp() - at).max(0) / 86_400);
+            let reauth_recommended = refresh_token_age_days.is_some_and(|days| days >= 6);
             json!({"configured":true,"connection_state":c.state,"identity_last_verified_at":c.verified_at,
             "status_is_cached":true,"activity_scope_granted":has_scope(ACTIVITY_SCOPE),
             "sleep_scope_granted":has_scope(SLEEP_SCOPE),
             "health_metrics_scope_granted":has_scope(METRICS_SCOPE),
             "access_token_expired":c.token.as_ref().map(|t| t.expires_at <= Utc::now().timestamp()),
             "refresh_token_present":c.token.as_ref().is_some_and(|t| t.refresh_token.is_some()),
+            "refresh_token_age_days":refresh_token_age_days,
+            "reauth_recommended":reauth_recommended,
             "remote_revocation_pending":c.state == ConnectionState::Disconnected && c.token.is_some()})
         }
     }
@@ -712,7 +724,7 @@ async fn authorize(
     let code = wait_callback(listener, state, receiver, Duration::from_secs(timeout_secs)).await?;
     finish_authorization(
         store,
-        GoogleHttp::new()?,
+        Arc::new(GoogleHttp::new()?),
         downloaded.installed,
         &code,
         &redirect,
@@ -744,7 +756,7 @@ fn authorization_url(
 
 async fn finish_authorization(
     store: CredentialStore,
-    http: GoogleHttp,
+    http: Arc<GoogleHttp>,
     client: ClientConfig,
     code: &str,
     redirect: &str,
@@ -762,12 +774,14 @@ async fn finish_authorization(
     }
     let bytes = http.post_form(&http.token_url, &form).await?;
     let token = GoogleHttp::decode::<TokenResponse>(&bytes)?.into_stored(None)?;
+    let authorized_at = token.refresh_token.as_ref().map(|_| Utc::now().timestamp());
     let credentials = Credentials {
         client,
         token: Some(token),
         state: ConnectionState::Unverified,
         health_user_id: None,
         verified_at: None,
+        authorized_at,
     };
     store.save(&credentials)?;
     let mut session = GoogleSession {
@@ -796,7 +810,7 @@ fn load_session(store: CredentialStore) -> Result<GoogleSession> {
         .context("Google is not configured; run google auth --client <Desktop JSON path>")?;
     Ok(GoogleSession {
         store,
-        http: GoogleHttp::new()?,
+        http: Arc::new(GoogleHttp::new()?),
         credentials,
     })
 }
@@ -849,45 +863,326 @@ pub(crate) async fn run(command: GoogleCommand) -> Result<()> {
 
 /// Most days one `daily` call may read; chunked by each metric's rollup limit.
 const MAX_DAILY_DAYS: i64 = 92;
+const MAX_CONCURRENT_REQUESTS: usize = 4;
 
-/// Sanitized cached state for the MCP `status` tool; no network access.
-pub(crate) fn cached_status() -> Result<Value> {
-    let store = CredentialStore::open(google_config_directory()?)?;
-    Ok(status(store.load()?.as_ref()))
+/// Shared HTTP pool + narrow credential lock for MCP tool calls.
+#[derive(Clone)]
+pub(crate) struct GoogleClient {
+    config_dir: PathBuf,
+    http: Arc<GoogleHttp>,
+    lock: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// Daily steps for an inclusive date range, read live from Google Health.
-pub(crate) async fn daily_steps(start: NaiveDate, last: NaiveDate) -> Result<Value> {
-    let mut session = load_session(CredentialStore::open(google_config_directory()?)?)?;
-    daily_steps_in(&mut session, start, last).await
-}
-
-/// Days without an observation stay `null` (never 0); `complete` is false for
-/// today, whose total is still growing.
-async fn daily_steps_in(
-    session: &mut GoogleSession,
-    start: NaiveDate,
-    last: NaiveDate,
-) -> Result<Value> {
-    let end = date_range_end(start, last)?;
-    let today = Local::now().date_naive();
-    session.ensure_token().await?;
-    let mut days = Vec::new();
-    let mut cursor = start;
-    while cursor < end {
-        let window_end =
-            (cursor + chrono::Duration::days(DailyMetric::Steps.max_window_days())).min(end);
-        for day in session
-            .steps(cursor, window_end, SourceFamily::AllSources)
-            .await?
-        {
-            days.push(json!({"date":day.date,"steps":day.steps,"presence":day.presence,"complete":day.date < today}));
-        }
-        cursor = window_end;
+impl GoogleClient {
+    pub(crate) fn new() -> Result<Self> {
+        Ok(Self {
+            config_dir: google_config_directory()?,
+            http: Arc::new(GoogleHttp::new()?),
+            lock: Arc::new(tokio::sync::Mutex::new(())),
+        })
     }
-    Ok(
-        json!({"source":"google-health","source_family":SourceFamily::AllSources.name(),"days":days}),
-    )
+
+    #[cfg(test)]
+    pub(crate) fn with_http(config_dir: PathBuf, http: Arc<GoogleHttp>) -> Self {
+        Self {
+            config_dir,
+            http,
+            lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_credentials(
+        config_dir: PathBuf,
+        base: &str,
+        authorized_at: Option<i64>,
+    ) -> Result<Self> {
+        let store = CredentialStore::open(config_dir.clone())?;
+        store.save(&Credentials {
+            client: ClientConfig {
+                client_id: "synthetic-client".into(),
+                client_secret: None,
+            },
+            token: Some(StoredToken {
+                access_token: "ACCESS_SECRET_MARKER".into(),
+                refresh_token: Some("REFRESH_SECRET_MARKER".into()),
+                expires_at: Utc::now().timestamp() + 3600,
+                scopes: SCOPES.iter().map(|s| (*s).to_owned()).collect(),
+            }),
+            state: ConnectionState::Connected,
+            health_user_id: Some("PRIVATE_ID_MARKER".into()),
+            verified_at: Some(123),
+            authorized_at,
+        })?;
+        Ok(Self::with_http(
+            config_dir,
+            Arc::new(GoogleHttp::mock(base)?),
+        ))
+    }
+
+    fn open_session(&self) -> Result<GoogleSession> {
+        let store = CredentialStore::open(self.config_dir.clone())?;
+        let credentials = store
+            .load()?
+            .context("Google is not configured; run google auth --client <Desktop JSON path>")?;
+        Ok(GoogleSession {
+            store,
+            http: Arc::clone(&self.http),
+            credentials,
+        })
+    }
+
+    async fn access_token_for(&self, scope: &str) -> Result<String> {
+        let _guard = self.lock.lock().await;
+        let mut session = self.open_session()?;
+        session.ensure_token().await?;
+        session.require_scope(scope)?;
+        Ok(session.access_token()?.to_owned())
+    }
+
+    async fn refresh_if_stale(&self, failed_token: &str, scope: &str) -> Result<String> {
+        let _guard = self.lock.lock().await;
+        let mut session = self.open_session()?;
+        if matches!(
+            session.credentials.state,
+            ConnectionState::Disconnected | ConnectionState::NeedsAuthorization
+        ) {
+            bail!("Google access is disabled; reconnect using google auth");
+        }
+        let needs_refresh = match session.credentials.token.as_ref() {
+            Some(token) => {
+                token.access_token == failed_token
+                    || token.expires_at <= Utc::now().timestamp() + 30
+            }
+            None => bail!("no Google token; run google auth"),
+        };
+        if needs_refresh {
+            session.refresh().await?;
+        }
+        session.require_scope(scope)?;
+        Ok(session.access_token()?.to_owned())
+    }
+
+    async fn mark_needs_authorization(&self, failed_token: &str) -> Result<()> {
+        let _guard = self.lock.lock().await;
+        let mut session = self.open_session()?;
+        if session
+            .credentials
+            .token
+            .as_ref()
+            .is_some_and(|t| t.access_token == failed_token)
+        {
+            session.credentials.state = ConnectionState::NeedsAuthorization;
+            session.credentials.verified_at = None;
+            session.store.save(&session.credentials)?;
+        }
+        Ok(())
+    }
+
+    async fn read(&self, query: &HealthQuery<'_>) -> Result<Vec<u8>> {
+        let token = self.access_token_for(query.scope()).await?;
+        self.read_with(&token, query).await
+    }
+
+    /// Reads with a token the caller already holds, so fan-out tasks do not
+    /// each reopen the credential store (its OS lock is non-blocking).
+    async fn read_with(&self, token: &str, query: &HealthQuery<'_>) -> Result<Vec<u8>> {
+        let mut result = self.http.read_data(token, query).await;
+        if matches!(result, Err(ApiError::Unauthorized)) {
+            let refreshed = self.refresh_if_stale(token, query.scope()).await?;
+            result = self.http.read_data(&refreshed, query).await;
+            if matches!(result, Err(ApiError::Unauthorized)) {
+                self.mark_needs_authorization(&refreshed).await?;
+            }
+        }
+        Ok(result?)
+    }
+
+    /// Sanitized cached state for the MCP `status` tool; no network access.
+    pub(crate) async fn cached_status(&self) -> Result<Value> {
+        let _guard = self.lock.lock().await;
+        let store = CredentialStore::open(self.config_dir.clone())?;
+        Ok(status(store.load()?.as_ref()))
+    }
+
+    /// Daily steps for an inclusive date range, read live from Google Health.
+    /// Days without an observation stay `null` (never 0); `complete` is false for today.
+    pub(crate) async fn daily_steps(&self, start: NaiveDate, last: NaiveDate) -> Result<Value> {
+        let end = date_range_end(start, last)?;
+        let today = Local::now().date_naive();
+        let mut days = Vec::new();
+        let mut cursor = start;
+        while cursor < end {
+            let window_end =
+                (cursor + chrono::Duration::days(DailyMetric::Steps.max_window_days())).min(end);
+            let bytes = self
+                .read(&HealthQuery::Daily(
+                    DailyMetric::Steps,
+                    cursor,
+                    window_end,
+                    SourceFamily::AllSources,
+                ))
+                .await?;
+            for day in google_health::parse_steps(&bytes, cursor, window_end)
+                .map_err(|_| ApiError::InvalidResponse)?
+            {
+                days.push(json!({"date":day.date,"steps":day.steps,"presence":day.presence,"complete":day.date < today}));
+            }
+            cursor = window_end;
+        }
+        Ok(
+            json!({"source":"google-health","source_family":SourceFamily::AllSources.name(),"days":days}),
+        )
+    }
+
+    /// Daily reconciled aggregates; active kcal and total kcal are separate values.
+    pub(crate) async fn daily_activity(&self, start: NaiveDate, last: NaiveDate) -> Result<Value> {
+        let end = date_range_end(start, last)?;
+        let token = self.access_token_for(ACTIVITY_SCOPE).await?;
+        tokio::time::timeout(
+            Duration::from_secs(180),
+            self.daily_activity_windows(start, end, token.into()),
+        )
+        .await
+        .context("Google daily activity query timed out")?
+    }
+
+    async fn daily_activity_windows(
+        &self,
+        start: NaiveDate,
+        end: NaiveDate,
+        token: Arc<str>,
+    ) -> Result<Value> {
+        let today = Local::now().date_naive();
+        let mut days: Vec<Value> = (0..(end - start).num_days())
+            .map(|offset| {
+                let date = start + chrono::Duration::days(offset);
+                json!({"date":date,"distance_meters":null,"active_calories_kcal":null,"total_calories_kcal":null,"complete":date < today})
+            })
+            .collect();
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS));
+        let mut set = tokio::task::JoinSet::new();
+        for (metric, field) in [
+            (DailyMetric::Distance, "distance_meters"),
+            (DailyMetric::ActiveCalories, "active_calories_kcal"),
+            (DailyMetric::TotalCalories, "total_calories_kcal"),
+        ] {
+            let mut cursor = start;
+            while cursor < end {
+                let window_end =
+                    (cursor + chrono::Duration::days(metric.max_window_days())).min(end);
+                let client = self.clone();
+                let permit = semaphore.clone();
+                let token = token.clone();
+                set.spawn(async move {
+                    let _permit = permit.acquire_owned().await.context("semaphore closed")?;
+                    let query =
+                        HealthQuery::Daily(metric, cursor, window_end, SourceFamily::AllSources);
+                    let bytes = client.read_with(&token, &query).await?;
+                    let values = google_health::parse_activity(&bytes, metric, cursor, window_end)?;
+                    Ok::<_, anyhow::Error>((field, cursor, values))
+                });
+                cursor = window_end;
+            }
+        }
+        while let Some(joined) = set.join_next().await {
+            let (field, cursor, values) = joined.context("daily activity task failed")??;
+            let offset = (cursor - start).num_days() as usize;
+            for (index, value) in values.into_iter().enumerate() {
+                days[offset + index][field] = json!(value);
+            }
+        }
+        Ok(json!({"source":"google-health","source_family":"all-sources","days":days}))
+    }
+
+    /// Daily heart rate rollups (avg/min/max bpm) chunked in 14-day windows.
+    pub(crate) async fn daily_heart_rate(
+        &self,
+        start: NaiveDate,
+        last: NaiveDate,
+    ) -> Result<Value> {
+        let end = date_range_end(start, last)?;
+        let token = self.access_token_for(METRICS_SCOPE).await?;
+        tokio::time::timeout(
+            Duration::from_secs(180),
+            self.daily_heart_rate_windows(start, end, token.into()),
+        )
+        .await
+        .context("Google daily heart rate query timed out")?
+    }
+
+    async fn daily_heart_rate_windows(
+        &self,
+        start: NaiveDate,
+        end: NaiveDate,
+        token: Arc<str>,
+    ) -> Result<Value> {
+        let today = Local::now().date_naive();
+        let mut days = vec![Value::Null; (end - start).num_days() as usize];
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS));
+        let mut set = tokio::task::JoinSet::new();
+        let mut cursor = start;
+        while cursor < end {
+            let window_end = (cursor
+                + chrono::Duration::days(DailyMetric::HeartRate.max_window_days()))
+            .min(end);
+            let client = self.clone();
+            let permit = semaphore.clone();
+            let token = token.clone();
+            set.spawn(async move {
+                let _permit = permit.acquire_owned().await.context("semaphore closed")?;
+                let query = HealthQuery::Daily(
+                    DailyMetric::HeartRate,
+                    cursor,
+                    window_end,
+                    SourceFamily::AllSources,
+                );
+                let bytes = client.read_with(&token, &query).await?;
+                let rows = google_health::parse_daily_heart_rate(&bytes, cursor, window_end)?;
+                Ok::<_, anyhow::Error>((cursor, rows))
+            });
+            cursor = window_end;
+        }
+        while let Some(joined) = set.join_next().await {
+            let (cursor, rows) = joined.context("daily heart rate task failed")??;
+            let offset = (cursor - start).num_days() as usize;
+            for (index, row) in rows.into_iter().enumerate() {
+                days[offset + index] = json!({
+                    "date": row.date,
+                    "avg_bpm": row.avg_bpm,
+                    "min_bpm": row.min_bpm,
+                    "max_bpm": row.max_bpm,
+                    "complete": row.date < today,
+                });
+            }
+        }
+        Ok(json!({"source":"google-health","source_family":"all-sources","days":days}))
+    }
+
+    pub(crate) async fn records(
+        &self,
+        kind: RecordKind,
+        filter: &str,
+        page_token: Option<&str>,
+        reconciled: bool,
+    ) -> Result<Value> {
+        if page_token.is_some_and(|t| t.is_empty() || t.len() > 4096) {
+            bail!("page_token must contain 1 to 4096 bytes");
+        }
+        let bytes = self
+            .read(&HealthQuery::Records {
+                kind,
+                filter,
+                page_token,
+                reconciled,
+            })
+            .await?;
+        let result = google_health::parse_records(&bytes, kind)?;
+        if page_token.is_some() && result["next_page_token"].as_str() == page_token {
+            bail!(ApiError::InvalidResponse);
+        }
+        Ok(result)
+    }
 }
 
 pub(crate) fn date_range_end(start: NaiveDate, last: NaiveDate) -> Result<NaiveDate> {
@@ -899,84 +1194,6 @@ pub(crate) fn date_range_end(start: NaiveDate, last: NaiveDate) -> Result<NaiveD
         bail!("at most {MAX_DAILY_DAYS} days per call");
     }
     last.succ_opt().context("end_date overflows")
-}
-
-/// Daily reconciled aggregates; active kcal and total kcal are separate values.
-pub(crate) async fn daily_activity(start: NaiveDate, last: NaiveDate) -> Result<Value> {
-    date_range_end(start, last)?;
-    let mut session = load_session(CredentialStore::open(google_config_directory()?)?)?;
-    tokio::time::timeout(
-        Duration::from_secs(180),
-        daily_activity_in(&mut session, start, last),
-    )
-    .await
-    .context("Google daily activity query timed out")?
-}
-
-async fn daily_activity_in(
-    session: &mut GoogleSession,
-    start: NaiveDate,
-    last: NaiveDate,
-) -> Result<Value> {
-    let end = date_range_end(start, last)?;
-    let today = Local::now().date_naive();
-    let mut days: Vec<Value> = (0..(end-start).num_days()).map(|offset| {
-        let date = start + chrono::Duration::days(offset);
-        json!({"date":date,"distance_meters":null,"active_calories_kcal":null,"total_calories_kcal":null,"complete":date < today})
-    }).collect();
-    for (metric, field) in [
-        (DailyMetric::Distance, "distance_meters"),
-        (DailyMetric::ActiveCalories, "active_calories_kcal"),
-        (DailyMetric::TotalCalories, "total_calories_kcal"),
-    ] {
-        let mut cursor = start;
-        while cursor < end {
-            let window_end = (cursor + chrono::Duration::days(metric.max_window_days())).min(end);
-            let bytes = session
-                .read(&HealthQuery::Daily(
-                    metric,
-                    cursor,
-                    window_end,
-                    SourceFamily::AllSources,
-                ))
-                .await?;
-            let values = google_health::parse_activity(&bytes, metric, cursor, window_end)?;
-            let offset = (cursor - start).num_days() as usize;
-            for (index, value) in values.into_iter().enumerate() {
-                days[offset + index][field] = json!(value);
-            }
-            cursor = window_end;
-        }
-    }
-    Ok(json!({"source":"google-health","source_family":"all-sources","days":days}))
-}
-
-pub(crate) async fn records(
-    kind: RecordKind,
-    filter: &str,
-    page_token: Option<&str>,
-) -> Result<Value> {
-    if page_token.is_some_and(|t| t.is_empty() || t.len() > 4096) {
-        bail!("page_token must contain 1 to 4096 bytes");
-    }
-    let mut session = load_session(CredentialStore::open(google_config_directory()?)?)?;
-    records_in(&mut session, kind, filter, page_token).await
-}
-
-async fn records_in(
-    session: &mut GoogleSession,
-    kind: RecordKind,
-    filter: &str,
-    page_token: Option<&str>,
-) -> Result<Value> {
-    let bytes = session
-        .read(&HealthQuery::Records(kind, filter, page_token))
-        .await?;
-    let result = google_health::parse_records(&bytes, kind)?;
-    if page_token.is_some() && result["next_page_token"].as_str() == page_token {
-        bail!(ApiError::InvalidResponse);
-    }
-    Ok(result)
 }
 
 #[cfg(test)]
@@ -1011,7 +1228,6 @@ mod tests {
 
     #[derive(Clone)]
     struct Replies {
-        responses: Arc<Mutex<VecDeque<(StatusCode, Value)>>>,
         calls: Arc<Mutex<Vec<(String, String, String)>>>,
     }
     struct Mock {
@@ -1026,39 +1242,52 @@ mod tests {
     }
     impl Mock {
         async fn start(responses: Vec<(StatusCode, Value)>) -> Self {
+            let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
+            Self::start_with(move |_, _, _| {
+                queue
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or((StatusCode::INTERNAL_SERVER_ERROR, json!({})))
+            })
+            .await
+        }
+
+        async fn start_with<F>(handler: F) -> Self
+        where
+            F: Fn(&str, &str, &str) -> (StatusCode, Value) + Send + Sync + 'static,
+        {
+            let handler = Arc::new(handler);
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
                 .await
                 .unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
+            let calls = Arc::new(Mutex::new(Vec::new()));
             let replies = Replies {
-                responses: Arc::new(Mutex::new(responses.into())),
-                calls: Arc::new(Mutex::new(Vec::new())),
+                calls: calls.clone(),
             };
-            let app = Router::new()
-                .fallback(any(
-                    |State(replies): State<Replies>, request: Request| async move {
-                        let (parts, body) = request.into_parts();
-                        let body = to_bytes(body, 1024 * 1024).await.unwrap();
-                        replies.calls.lock().unwrap().push((
-                            parts.uri.to_string(),
-                            parts
-                                .headers
-                                .get("authorization")
-                                .and_then(|h| h.to_str().ok())
-                                .unwrap_or("")
-                                .to_owned(),
-                            String::from_utf8(body.to_vec()).unwrap(),
-                        ));
-                        let response = replies
-                            .responses
-                            .lock()
-                            .unwrap()
-                            .pop_front()
-                            .unwrap_or((StatusCode::INTERNAL_SERVER_ERROR, json!({})));
-                        (response.0, Json(response.1))
-                    },
-                ))
-                .with_state(replies.clone());
+            let app = Router::new().fallback(any(move |request: Request| {
+                let handler = handler.clone();
+                let calls = calls.clone();
+                async move {
+                    let (parts, body) = request.into_parts();
+                    let body = to_bytes(body, 1024 * 1024).await.unwrap();
+                    let uri = parts.uri.to_string();
+                    let auth = parts
+                        .headers
+                        .get("authorization")
+                        .and_then(|h| h.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    let body = String::from_utf8(body.to_vec()).unwrap();
+                    calls
+                        .lock()
+                        .unwrap()
+                        .push((uri.clone(), auth.clone(), body.clone()));
+                    let response = handler(&uri, &auth, &body);
+                    (response.0, Json(response.1))
+                }
+            }));
             let task = tokio::spawn(async move {
                 axum::serve(listener, app).await.unwrap();
             });
@@ -1085,7 +1314,16 @@ mod tests {
             state: ConnectionState::Connected,
             health_user_id: Some("PRIVATE_ID_MARKER".into()),
             verified_at: Some(123),
+            authorized_at: None,
         }
+    }
+
+    fn test_client(temp: &Temporary, creds: &Credentials, base: &str) -> Result<GoogleClient> {
+        temp.store()?.save(creds)?;
+        Ok(GoogleClient::with_http(
+            temp.0.clone(),
+            Arc::new(GoogleHttp::mock(base)?),
+        ))
     }
 
     fn refreshed() -> Value {
@@ -1310,17 +1548,17 @@ mod tests {
             authorization_url("synthetic-client", "http://127.0.0.1:12345/", false)?;
         let session = finish_authorization(
             temporary.store()?,
-            GoogleHttp::mock(&mock.base)?,
+            Arc::new(GoogleHttp::mock(&mock.base)?),
             credentials(false).client,
             "CODE_SECRET_MARKER",
             "http://127.0.0.1:12345/",
             &verifier,
         )
         .await?;
-        assert_eq!(
-            status(Some(&session.credentials))["connection_state"],
-            "connected"
-        );
+        let state = status(Some(&session.credentials));
+        assert_eq!(state["connection_state"], "connected");
+        assert_eq!(state["refresh_token_age_days"], 0);
+        assert_eq!(state["reauth_recommended"], false);
         let calls = mock.replies.calls.lock().unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].0, "/token");
@@ -1342,7 +1580,7 @@ mod tests {
         let mock = Mock::start(vec![(StatusCode::BAD_REQUEST, json!({"error":{"message":"PRIVATE_SECRET_MARKER","details":[{"reason":"ACCOUNT_NOT_LINKED"}]}}))]).await;
         let mut session = GoogleSession {
             store: temporary.store()?,
-            http: GoogleHttp::mock(&mock.base)?,
+            http: Arc::new(GoogleHttp::mock(&mock.base)?),
             credentials: credentials(false),
         };
         let error = session.verify_identity().await.unwrap_err().to_string();
@@ -1371,7 +1609,7 @@ mod tests {
         .await;
         let mut session = GoogleSession {
             store: temporary.store()?,
-            http: GoogleHttp::mock(&mock.base)?,
+            http: Arc::new(GoogleHttp::mock(&mock.base)?),
             credentials: credentials(true),
         };
         session.verify_identity().await?;
@@ -1410,7 +1648,7 @@ mod tests {
         .await;
         let mut session = GoogleSession {
             store: temporary.store()?,
-            http: GoogleHttp::mock(&mock.base)?,
+            http: Arc::new(GoogleHttp::mock(&mock.base)?),
             credentials: credentials(false),
         };
         session.verify_identity().await?;
@@ -1439,17 +1677,17 @@ mod tests {
             json!({"date":{"year":date.year(),"month":date.month(),"day":date.day()}})
         };
         let data = json!({"rollupDataPoints":[{"civilStartTime":civil(start),"civilEndTime":civil(start.succ_opt().unwrap()),"steps":{"countSum":"54321"}}]});
-        let mock = Mock::start(vec![
+        let mut responses = vec![
             (StatusCode::OK, identity()),
             (StatusCode::OK, data),
             (StatusCode::OK, json!({"dataPoints":[{"sleep":{}}]})),
             (StatusCode::FORBIDDEN, json!({})),
-            (StatusCode::OK, json!({})),
-        ])
-        .await;
+        ];
+        responses.resize_with(PROBE_TYPES.len() + 2, || (StatusCode::OK, json!({})));
+        let mock = Mock::start(responses).await;
         let mut session = GoogleSession {
             store: temporary.store()?,
-            http: GoogleHttp::mock(&mock.base)?,
+            http: Arc::new(GoogleHttp::mock(&mock.base)?),
             credentials: credentials(false),
         };
         let output = session.probe(SourceFamily::AllSources, false).await?;
@@ -1487,7 +1725,7 @@ mod tests {
         .await;
         let mut session = GoogleSession {
             store: temporary.store()?,
-            http: GoogleHttp::mock(&mock.base)?,
+            http: Arc::new(GoogleHttp::mock(&mock.base)?),
             credentials: credentials(false),
         };
         assert!(session.disconnect().await.is_err());
@@ -1539,7 +1777,7 @@ mod tests {
         .await;
         let mut session = GoogleSession {
             store: temporary.store()?,
-            http: GoogleHttp::mock(&mock.base)?,
+            http: Arc::new(GoogleHttp::mock(&mock.base)?),
             credentials: credentials(false),
         };
         assert!(session.verify_identity().await.is_err());
@@ -1576,17 +1814,12 @@ mod tests {
     #[tokio::test]
     async fn empty_probe_stays_unknown_and_does_not_pass_p0() -> Result<()> {
         let temporary = Temporary::new();
-        let mock = Mock::start(vec![
-            (StatusCode::OK, identity()),
-            (StatusCode::OK, json!({})),
-            (StatusCode::OK, json!({})),
-            (StatusCode::OK, json!({})),
-            (StatusCode::OK, json!({})),
-        ])
-        .await;
+        let mut responses = vec![(StatusCode::OK, identity()), (StatusCode::OK, json!({}))];
+        responses.resize_with(PROBE_TYPES.len() + 2, || (StatusCode::OK, json!({})));
+        let mock = Mock::start(responses).await;
         let mut session = GoogleSession {
             store: temporary.store()?,
-            http: GoogleHttp::mock(&mock.base)?,
+            http: Arc::new(GoogleHttp::mock(&mock.base)?),
             credentials: credentials(false),
         };
         let output = session.probe(SourceFamily::AllSources, false).await?;
@@ -1605,15 +1838,11 @@ mod tests {
             (StatusCode::OK, json!({})),
         ])
         .await;
-        let mut session = GoogleSession {
-            store: temporary.store()?,
-            http: GoogleHttp::mock(&mock.base)?,
-            credentials: credentials(false),
-        };
+        let client = test_client(&temporary, &credentials(false), &mock.base)?;
         // Two windows: [07-16, 10-14) carries STEPS_JSON, [10-14, 10-15) is empty.
         let start = NaiveDate::from_ymd_opt(2026, 7, 16).unwrap();
         let last = NaiveDate::from_ymd_opt(2026, 10, 14).unwrap();
-        let output = daily_steps_in(&mut session, start, last).await?;
+        let output = client.daily_steps(start, last).await?;
         let days = output["days"].as_array().unwrap();
         assert_eq!(days.len(), 91);
         assert_eq!(days[83]["steps"], 1000);
@@ -1621,7 +1850,7 @@ mod tests {
         assert_eq!(days[90]["steps"], Value::Null);
         assert_eq!(mock.replies.calls.lock().unwrap().len(), 2);
         assert!(!output.to_string().contains("PRIVATE_ID_MARKER"));
-        assert!(daily_steps_in(&mut session, last, start).await.is_err());
+        assert!(client.daily_steps(last, start).await.is_err());
         Ok(())
     }
 
@@ -1637,28 +1866,26 @@ mod tests {
                 "civilStartTime":civil(start),"civilEndTime":civil(start.succ_opt().unwrap()),field:value
             }]})
         };
+        let dist = response("distance", json!({"millimetersSum":"1500500"}));
+        let active = response("activeEnergyBurned", json!({"kcalSum":75.5}));
+        let total = response("totalCalories", json!({"kcalSum":1500.0}));
         let temporary = Temporary::new();
-        let mock = Mock::start(vec![
-            (
-                StatusCode::OK,
-                response("distance", json!({"millimetersSum":"1500500"})),
-            ),
-            (
-                StatusCode::OK,
-                response("activeEnergyBurned", json!({"kcalSum":75.5})),
-            ),
-            (
-                StatusCode::OK,
-                response("totalCalories", json!({"kcalSum":1500.0})),
-            ),
-        ])
+        let mock = Mock::start_with(move |uri, _, _| {
+            if uri.contains("/distance/") {
+                (StatusCode::OK, dist.clone())
+            } else if uri.contains("/active-energy-burned/") {
+                (StatusCode::OK, active.clone())
+            } else if uri.contains("/total-calories/") {
+                (StatusCode::OK, total.clone())
+            } else {
+                (StatusCode::NOT_FOUND, json!({}))
+            }
+        })
         .await;
-        let mut session = GoogleSession {
-            store: temporary.store()?,
-            http: GoogleHttp::mock(&mock.base)?,
-            credentials: credentials(false),
-        };
-        let result = daily_activity_in(&mut session, start, start.succ_opt().unwrap()).await?;
+        let client = test_client(&temporary, &credentials(false), &mock.base)?;
+        let result = client
+            .daily_activity(start, start.succ_opt().unwrap())
+            .await?;
         assert_eq!(result["days"][0]["distance_meters"], 1500.5);
         assert_eq!(result["days"][0]["active_calories_kcal"], 75.5);
         assert_eq!(result["days"][0]["total_calories_kcal"], 1500.0);
@@ -1668,13 +1895,15 @@ mod tests {
         {
             let calls = mock.replies.calls.lock().unwrap();
             assert_eq!(calls.len(), 3);
-            assert!(calls[0].0.contains("/distance/dataPoints:dailyRollUp"));
-            assert!(calls[1]
-                .0
-                .contains("/active-energy-burned/dataPoints:dailyRollUp"));
-            assert!(calls[2]
-                .0
-                .contains("/total-calories/dataPoints:dailyRollUp"));
+            assert!(calls
+                .iter()
+                .any(|c| c.0.contains("/distance/dataPoints:dailyRollUp")));
+            assert!(calls
+                .iter()
+                .any(|c| c.0.contains("/active-energy-burned/dataPoints:dailyRollUp")));
+            assert!(calls
+                .iter()
+                .any(|c| c.0.contains("/total-calories/dataPoints:dailyRollUp")));
             for call in calls.iter() {
                 let body: Value = serde_json::from_str(&call.2)?;
                 assert_eq!(body["windowSizeDays"], 1);
@@ -1686,11 +1915,27 @@ mod tests {
         }
         // 20-day range: 1 call each for distance/active-energy-burned (90d cap), 2 for total-calories (14d cap).
         let window_mock = Mock::start(vec![(StatusCode::OK, json!({})); 4]).await;
-        session.http = GoogleHttp::mock(&window_mock.base)?;
-        let twenty =
-            daily_activity_in(&mut session, start, start + chrono::Duration::days(19)).await?;
+        let client = GoogleClient::with_http(
+            temporary.0.clone(),
+            Arc::new(GoogleHttp::mock(&window_mock.base)?),
+        );
+        let twenty = client
+            .daily_activity(start, start + chrono::Duration::days(19))
+            .await?;
         assert_eq!(twenty["days"].as_array().unwrap().len(), 20);
         assert_eq!(window_mock.replies.calls.lock().unwrap().len(), 4);
+
+        // 92-day range: 2 distance + 2 active-energy-burned + 7 total-calories = 11 concurrent windows.
+        let full_mock = Mock::start(vec![(StatusCode::OK, json!({})); 11]).await;
+        let client = GoogleClient::with_http(
+            temporary.0.clone(),
+            Arc::new(GoogleHttp::mock(&full_mock.base)?),
+        );
+        let full_end = Local::now().date_naive();
+        let full_start = full_end - chrono::Duration::days(91);
+        let full = client.daily_activity(full_start, full_end).await?;
+        assert_eq!(full["days"].as_array().unwrap().len(), 92);
+        assert_eq!(full_mock.replies.calls.lock().unwrap().len(), 11);
         Ok(())
     }
 
@@ -1706,41 +1951,40 @@ mod tests {
             (StatusCode::OK,json!({})),
             (StatusCode::OK,json!({"dataPoints":[{"heartRate":{"sampleTime":{"physicalTime":"2026-10-10T17:00:00Z"},"beatsPerMinute":"70"}}]})),
         ]).await;
-        let mut credentials = credentials(false);
-        credentials.token.as_mut().unwrap().scopes = vec![
+        let mut creds = credentials(false);
+        creds.token.as_mut().unwrap().scopes = vec![
             google_health::SLEEP_SCOPE.into(),
             google_health::METRICS_SCOPE.into(),
         ];
-        let mut session = GoogleSession {
-            store: temporary.store()?,
-            http: GoogleHttp::mock(&mock.base)?,
-            credentials,
-        };
+        let client = test_client(&temporary, &creds, &mock.base)?;
         let filter = "sleep.interval.civil_end_time >= \"2026-10-11\" AND sleep.interval.civil_end_time < \"2026-10-12\"";
-        let first = records_in(&mut session, RecordKind::Sleep, filter, None).await?;
+        let first = client
+            .records(RecordKind::Sleep, filter, None, false)
+            .await?;
         assert_eq!(first["records"][0]["summary"]["minutes_asleep"], 420);
         assert!(!first.to_string().contains("PRIVATE_ID"));
-        let second = records_in(
-            &mut session,
-            RecordKind::Sleep,
-            filter,
-            first["next_page_token"].as_str(),
-        )
-        .await?;
+        let second = client
+            .records(
+                RecordKind::Sleep,
+                filter,
+                first["next_page_token"].as_str(),
+                false,
+            )
+            .await?;
         assert_eq!(second["has_more"], false);
-        let rate = records_in(
-            &mut session,
-            RecordKind::HeartRate,
-            "heart_rate.sample_time.physical_time >= \"2026-10-10T00:00:00Z\"",
-            None,
-        )
-        .await?;
+        let rate = client
+            .records(
+                RecordKind::HeartRate,
+                "heart_rate.sample_time.physical_time >= \"2026-10-10T00:00:00Z\"",
+                None,
+                false,
+            )
+            .await?;
         assert_eq!(rate["records"][0]["beats_per_minute"], 70);
-        assert!(
-            records_in(&mut session, RecordKind::Exercise, "unused", None)
-                .await
-                .is_err()
-        );
+        assert!(client
+            .records(RecordKind::Exercise, "unused", None, false)
+            .await
+            .is_err());
         let calls = mock.replies.calls.lock().unwrap();
         assert_eq!(calls.len(), 5);
         let url = reqwest::Url::parse(&format!("{}{}", mock.base, calls[3].0))?;
@@ -1766,22 +2010,20 @@ mod tests {
                 (StatusCode::UNAUTHORIZED, json!({})),
             ])
             .await;
-            let mut credentials = credentials(false);
-            credentials
+            let mut creds = credentials(false);
+            creds
                 .token
                 .as_mut()
                 .unwrap()
                 .scopes
                 .push(google_health::SLEEP_SCOPE.into());
-            let mut session = GoogleSession {
-                store: temporary.store()?,
-                http: GoogleHttp::mock(&mock.base)?,
-                credentials,
-            };
-            assert!(records_in(&mut session, RecordKind::Sleep, "unused", None)
+            let client = test_client(&temporary, &creds, &mock.base)?;
+            assert!(client
+                .records(RecordKind::Sleep, "unused", None, false)
                 .await
                 .is_err());
-            assert!(records_in(&mut session, RecordKind::Sleep, "unused", None)
+            assert!(client
+                .records(RecordKind::Sleep, "unused", None, false)
                 .await
                 .is_err());
             assert_eq!(
@@ -1790,11 +2032,201 @@ mod tests {
             );
             if !lose_scope {
                 assert_eq!(
-                    status(session.store.load()?.as_ref())["connection_state"],
+                    client.cached_status().await?["connection_state"],
                     "needs_authorization"
                 );
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_reads_and_status_do_not_block_on_http_io() -> Result<()> {
+        let temporary = Temporary::new();
+        let mut creds = credentials(false);
+        creds
+            .token
+            .as_mut()
+            .unwrap()
+            .scopes
+            .push(SLEEP_SCOPE.into());
+        let steps_started = Arc::new(tokio::sync::Notify::new());
+        let release_steps = Arc::new(tokio::sync::Notify::new());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let app = Router::new().fallback(any({
+            let steps_started = steps_started.clone();
+            let release_steps = release_steps.clone();
+            move |request: Request| {
+                let steps_started = steps_started.clone();
+                let release_steps = release_steps.clone();
+                async move {
+                    if request.uri().path().contains("/steps/") {
+                        steps_started.notify_one();
+                        release_steps.notified().await;
+                    }
+                    (StatusCode::OK, Json(json!({})))
+                }
+            }
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = test_client(&temporary, &creds, &base)?;
+        let day = NaiveDate::from_ymd_opt(2026, 10, 10).unwrap();
+        let slow = tokio::spawn({
+            let client = client.clone();
+            async move { client.daily_steps(day, day).await }
+        });
+        steps_started.notified().await;
+        assert_eq!(
+            client.cached_status().await?["connection_state"],
+            "connected"
+        );
+        let sleep = client
+            .records(
+                RecordKind::Sleep,
+                "sleep.interval.civil_end_time >= \"2026-10-10\"",
+                None,
+                false,
+            )
+            .await?;
+        assert_eq!(sleep["records"], json!([]));
+        release_steps.notify_one();
+        assert_eq!(slow.await??["days"][0]["date"], "2026-10-10");
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_flight_401_refresh_hits_token_endpoint_once() -> Result<()> {
+        let temporary = Temporary::new();
+        let mut creds = credentials(false);
+        creds
+            .token
+            .as_mut()
+            .unwrap()
+            .scopes
+            .push(SLEEP_SCOPE.into());
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let token_calls = Arc::new(AtomicU64::new(0));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let app = Router::new().fallback(any({
+            let barrier = barrier.clone();
+            let token_calls = token_calls.clone();
+            move |request: Request| {
+                let barrier = barrier.clone();
+                let token_calls = token_calls.clone();
+                async move {
+                    if request.uri().path() == "/token" {
+                        token_calls.fetch_add(1, Ordering::SeqCst);
+                        return (StatusCode::OK, Json(refreshed()));
+                    }
+                    let auth = request
+                        .headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth == "Bearer ACCESS_SECRET_MARKER" {
+                        barrier.wait().await;
+                        return (StatusCode::UNAUTHORIZED, Json(json!({})));
+                    }
+                    (StatusCode::OK, Json(json!({})))
+                }
+            }
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = test_client(&temporary, &creds, &base)?;
+        let day = NaiveDate::from_ymd_opt(2026, 10, 10).unwrap();
+        let (a, b) = tokio::join!(
+            client.daily_steps(day, day),
+            client.records(RecordKind::Sleep, "unused", None, false)
+        );
+        assert!(a.is_ok());
+        assert!(b.is_ok());
+        assert_eq!(token_calls.load(Ordering::SeqCst), 1);
+        server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn authorized_at_is_backward_compatible_and_warns_after_six_days() -> Result<()> {
+        let legacy: Credentials = serde_json::from_value(json!({
+            "client": {"client_id": "synthetic"},
+            "token": {
+                "access_token": "A",
+                "refresh_token": "R",
+                "expires_at": Utc::now().timestamp() + 3600,
+                "scopes": [ACTIVITY_SCOPE]
+            },
+            "state": "connected",
+            "health_user_id": null,
+            "verified_at": null
+        }))?;
+        let legacy_status = status(Some(&legacy));
+        assert!(legacy_status["refresh_token_age_days"].is_null());
+        assert_eq!(legacy_status["reauth_recommended"], false);
+
+        let mut five_days = credentials(false);
+        five_days.authorized_at = Some(Utc::now().timestamp() - 5 * 86_400 - 60);
+        let s5 = status(Some(&five_days));
+        assert_eq!(s5["refresh_token_age_days"], 5);
+        assert_eq!(s5["reauth_recommended"], false);
+
+        let mut six_days = credentials(false);
+        six_days.authorized_at = Some(Utc::now().timestamp() - 6 * 86_400);
+        let s6 = status(Some(&six_days));
+        assert_eq!(s6["refresh_token_age_days"], 6);
+        assert_eq!(s6["reauth_recommended"], true);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn daily_heart_rate_92_days_body_and_reconcile_endpoints() -> Result<()> {
+        let temporary = Temporary::new();
+        let mut creds = credentials(false);
+        creds
+            .token
+            .as_mut()
+            .unwrap()
+            .scopes
+            .push(METRICS_SCOPE.into());
+        let mock = Mock::start_with(|uri, _, _| {
+            if uri.contains("dataPoints:reconcile") {
+                (
+                    StatusCode::OK,
+                    json!({"dataPoints":[{"dataPointName":"users/1/dataTypes/weight/dataPoints/r1",
+                        "weight":{"sampleTime":{"physicalTime":"2026-10-10T08:00:00Z"},"weightGrams":70250}}],
+                        "nextPageToken":"reconcile-2"}),
+                )
+            } else {
+                (StatusCode::OK, json!({}))
+            }
+        })
+        .await;
+        let client = test_client(&temporary, &creds, &mock.base)?;
+        let end = NaiveDate::from_ymd_opt(2026, 10, 10).unwrap();
+        let start = end - chrono::Duration::days(91);
+        let hr = client.daily_heart_rate(start, end).await?;
+        assert_eq!(hr["days"].as_array().unwrap().len(), 92);
+        assert!(hr["days"][0]["avg_bpm"].is_null());
+        // 92 days / 14-day window = 7 requests.
+        assert_eq!(mock.replies.calls.lock().unwrap().len(), 7);
+
+        let weight = client
+            .records(
+                RecordKind::Weight,
+                "weight.sample_time.civil_time >= \"2026-10-10\"",
+                None,
+                true,
+            )
+            .await?;
+        assert_eq!(weight["records"][0]["weight_kg"], 70.25);
+        assert_eq!(weight["next_page_token"], "reconcile-2");
+        assert!(!weight.to_string().contains("dataPointName"));
+        let calls = mock.replies.calls.lock().unwrap();
+        let last_uri = &calls.last().unwrap().0;
+        assert!(last_uri.contains("/dataTypes/weight/dataPoints:reconcile"));
+        assert!(last_uri.contains("dataSourceFamily=users%2Fme%2FdataSourceFamilies%2Fall-sources"));
         Ok(())
     }
 }

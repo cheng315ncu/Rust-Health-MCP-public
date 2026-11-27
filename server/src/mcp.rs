@@ -1,4 +1,4 @@
-use std::{future::Future, sync::Arc};
+use std::{future::Future, time::Instant};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate, Utc};
@@ -7,9 +7,11 @@ use rmcp::{
     schemars, tool, tool_handler, tool_router, ServerHandler,
 };
 use serde::Deserialize;
-use tokio::sync::Mutex;
 
-use crate::{google_auth, google_health::RecordKind};
+use crate::{
+    google_auth,
+    google_health::{DailyMetric, RecordKind},
+};
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct DailyParams {
@@ -27,6 +29,50 @@ struct RecordParams {
     end_date: String,
     /// Continue the preceding response using the same dates; omit for first page.
     page_token: Option<String>,
+    /// Use Google Health reconciled stream across sources (default false).
+    #[serde(default)]
+    reconciled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum BodyMetric {
+    Weight,
+    Height,
+    BodyFat,
+}
+
+impl BodyMetric {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Weight => "weight",
+            Self::Height => "height",
+            Self::BodyFat => "body_fat",
+        }
+    }
+
+    fn record_kind(self) -> RecordKind {
+        match self {
+            Self::Weight => RecordKind::Weight,
+            Self::Height => RecordKind::Height,
+            Self::BodyFat => RecordKind::BodyFat,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct BodyParams {
+    /// Body metric to fetch: weight, height, or body_fat.
+    metric: BodyMetric,
+    /// Inclusive date in YYYY-MM-DD format.
+    start_date: String,
+    /// Inclusive date, at most today; at most 92 calendar days per call.
+    end_date: String,
+    /// Continue the preceding response using the same dates; omit for first page.
+    page_token: Option<String>,
+    /// Use Google Health reconciled stream across sources (default false).
+    #[serde(default)]
+    reconciled: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -37,29 +83,40 @@ struct HeartRateParams {
     end_time: String,
     /// Continue the preceding response using the same interval.
     page_token: Option<String>,
+    /// Use Google Health reconciled stream across sources (default false).
+    #[serde(default)]
+    reconciled: Option<bool>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct HealthMcpServer {
-    /// The credential store takes an exclusive OS lock; serialize calls in-process
-    /// so two concurrent tool calls wait instead of failing.
-    credentials: Arc<Mutex<()>>,
+    client: google_auth::GoogleClient,
     tool_router: ToolRouter<Self>,
 }
 
 impl HealthMcpServer {
-    fn new() -> Self {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            client: google_auth::GoogleClient::new()?,
+            tool_router: Self::tool_router(),
+        })
+    }
+
+    #[cfg(test)]
+    fn with_client(client: google_auth::GoogleClient) -> Self {
         Self {
-            credentials: Arc::new(Mutex::new(())),
+            client,
             tool_router: Self::tool_router(),
         }
     }
 
     async fn dated_records(
         &self,
+        tool: &'static str,
         kind: RecordKind,
         params: RecordParams,
-    ) -> std::result::Result<String, String> {
+    ) -> std::result::Result<serde_json::Value, String> {
+        let started = Instant::now();
         let start = parse_date(&params.start_date)?;
         let last = parse_date(&params.end_date)?;
         let end = google_auth::date_range_end(start, last).map_err(display_error)?;
@@ -67,18 +124,25 @@ impl HealthMcpServer {
             RecordKind::Sleep => "sleep.interval.civil_end_time",
             RecordKind::Exercise => "exercise.interval.civil_start_time",
             RecordKind::DailyOxygenSaturation => "daily_oxygen_saturation.date",
+            RecordKind::Weight => "weight.sample_time.civil_time",
+            RecordKind::Height => "height.sample_time.civil_time",
+            RecordKind::BodyFat => "body_fat.sample_time.civil_time",
             RecordKind::HeartRate => unreachable!("heart rate uses physical timestamps"),
         };
         let filter = format!("{field} >= \"{start}\" AND {field} < \"{end}\"");
-        let _guard = self.credentials.lock().await;
-        google_auth::records(kind, &filter, params.page_token.as_deref())
+        let reconciled = params.reconciled.unwrap_or(false);
+        let result = self
+            .client
+            .records(kind, &filter, params.page_token.as_deref(), reconciled)
             .await
             .map(|mut output| {
                 output["start_date"] = serde_json::json!(start);
                 output["end_date"] = serde_json::json!(last);
-                output.to_string()
+                output
             })
-            .map_err(display_error)
+            .map_err(display_error);
+        log_tool(tool, 1, started, result.is_ok());
+        result
     }
 }
 
@@ -88,86 +152,164 @@ impl HealthMcpServer {
         name = "daily",
         description = "Daily step totals from the wearable (Google Health, all sources) for an inclusive date range. steps is null when nothing was recorded; complete is false for today."
     )]
-    #[tracing::instrument(skip(self, params), fields(tool = "daily"))]
+    #[tracing::instrument(skip(self, params), fields(tool = "daily"), err)]
     async fn daily(
         &self,
         Parameters(params): Parameters<DailyParams>,
     ) -> std::result::Result<String, String> {
+        let started = Instant::now();
         let start = parse_date(&params.start_date)?;
         let last = parse_date(&params.end_date)?;
-        google_auth::date_range_end(start, last).map_err(display_error)?;
-        let _guard = self.credentials.lock().await;
-        google_auth::daily_steps(start, last)
+        let end = google_auth::date_range_end(start, last).map_err(display_error)?;
+        let result = self
+            .client
+            .daily_steps(start, last)
             .await
             .map(|output| output.to_string())
-            .map_err(display_error)
+            .map_err(display_error);
+        log_tool(
+            "daily",
+            rollup_windows(start, end, DailyMetric::Steps),
+            started,
+            result.is_ok(),
+        );
+        result
     }
 
     #[tool(
         name = "daily_activity",
         description = "Daily distance (meters), active calories (kcal) and total calories (kcal), inclusive dates, all Google Health sources. Missing measurements are null; complete is false today. Active calories are part of total calories; never add them together."
     )]
-    #[tracing::instrument(skip(self, params), fields(tool = "daily_activity"))]
+    #[tracing::instrument(skip(self, params), fields(tool = "daily_activity"), err)]
     async fn daily_activity(
         &self,
         Parameters(params): Parameters<DailyParams>,
     ) -> std::result::Result<String, String> {
+        let started = Instant::now();
         let start = parse_date(&params.start_date)?;
         let last = parse_date(&params.end_date)?;
-        google_auth::date_range_end(start, last).map_err(display_error)?;
-        let _guard = self.credentials.lock().await;
-        google_auth::daily_activity(start, last)
+        let end = google_auth::date_range_end(start, last).map_err(display_error)?;
+        let result = self
+            .client
+            .daily_activity(start, last)
             .await
             .map(|output| output.to_string())
-            .map_err(display_error)
+            .map_err(display_error);
+        let windows = [
+            DailyMetric::Distance,
+            DailyMetric::ActiveCalories,
+            DailyMetric::TotalCalories,
+        ]
+        .into_iter()
+        .map(|metric| rollup_windows(start, end, metric))
+        .sum();
+        log_tool("daily_activity", windows, started, result.is_ok());
+        result
+    }
+
+    #[tool(
+        name = "daily_heart_rate",
+        description = "Daily heart rate rollups (avg_bpm, min_bpm, max_bpm) from Google Health (all sources) for an inclusive date range up to 92 days. Days without data keep avg_bpm, min_bpm and max_bpm null; complete is false for today."
+    )]
+    #[tracing::instrument(skip(self, params), fields(tool = "daily_heart_rate"), err)]
+    async fn daily_heart_rate(
+        &self,
+        Parameters(params): Parameters<DailyParams>,
+    ) -> std::result::Result<String, String> {
+        let started = Instant::now();
+        let start = parse_date(&params.start_date)?;
+        let last = parse_date(&params.end_date)?;
+        let end = google_auth::date_range_end(start, last).map_err(display_error)?;
+        let result = self
+            .client
+            .daily_heart_rate(start, last)
+            .await
+            .map(|output| output.to_string())
+            .map_err(display_error);
+        log_tool(
+            "daily_heart_rate",
+            rollup_windows(start, end, DailyMetric::HeartRate),
+            started,
+            result.is_ok(),
+        );
+        result
     }
 
     #[tool(
         name = "sleep",
         description = "Sleep sessions, stages and minute summaries from Google Health, selected by inclusive local WAKE dates. Returns up to 25 source records; follow next_page_token with the same dates. Records may come from different sources; do not sum overlapping sessions."
     )]
-    #[tracing::instrument(skip(self, params), fields(tool = "sleep"))]
+    #[tracing::instrument(skip(self, params), fields(tool = "sleep"), err)]
     async fn sleep(
         &self,
         Parameters(params): Parameters<RecordParams>,
     ) -> std::result::Result<String, String> {
-        self.dated_records(RecordKind::Sleep, params).await
+        self.dated_records("sleep", RecordKind::Sleep, params)
+            .await
+            .map(|output| output.to_string())
     }
 
     #[tool(
         name = "exercise",
         description = "Exercise sessions selected by inclusive local START dates: type, interval, active duration (protobuf seconds), and available distance/calorie/average-heart-rate summaries. Up to 25 source records; follow next_page_token with the same dates. No GPS routes; do not sum overlapping sessions."
     )]
-    #[tracing::instrument(skip(self, params), fields(tool = "exercise"))]
+    #[tracing::instrument(skip(self, params), fields(tool = "exercise"), err)]
     async fn exercise(
         &self,
         Parameters(params): Parameters<RecordParams>,
     ) -> std::result::Result<String, String> {
-        self.dated_records(RecordKind::Exercise, params).await
+        self.dated_records("exercise", RecordKind::Exercise, params)
+            .await
+            .map(|output| output.to_string())
     }
 
     #[tool(
         name = "daily_spo2",
         description = "Daily blood oxygen saturation (SpO2, percent) by inclusive local date, usually computed over sleep. lower/upper_bound_percent are the API's documented confidence bounds, not the lowest or highest reading. Days without a record are absent. Up to 25 source records; follow next_page_token with the same dates; do not average records from different sources."
     )]
-    #[tracing::instrument(skip(self, params), fields(tool = "daily_spo2"))]
+    #[tracing::instrument(skip(self, params), fields(tool = "daily_spo2"), err)]
     async fn daily_spo2(
         &self,
         Parameters(params): Parameters<RecordParams>,
     ) -> std::result::Result<String, String> {
-        self.dated_records(RecordKind::DailyOxygenSaturation, params)
+        self.dated_records("daily_spo2", RecordKind::DailyOxygenSaturation, params)
             .await
+            .map(|output| output.to_string())
+    }
+
+    #[tool(
+        name = "body",
+        description = "Body measurements (weight in kg, height in cm, or body_fat in percent) by inclusive local date. Up to 25 records per page; follow next_page_token with the same dates."
+    )]
+    #[tracing::instrument(skip(self, params), fields(tool = "body"), err)]
+    async fn body(
+        &self,
+        Parameters(params): Parameters<BodyParams>,
+    ) -> std::result::Result<String, String> {
+        let metric = params.metric;
+        let record_params = RecordParams {
+            start_date: params.start_date,
+            end_date: params.end_date,
+            page_token: params.page_token,
+            reconciled: params.reconciled,
+        };
+        let mut output = self
+            .dated_records("body", metric.record_kind(), record_params)
+            .await?;
+        output["metric"] = serde_json::json!(metric.as_str());
+        Ok(output.to_string())
     }
 
     #[tool(
         name = "heart_rate",
         description = "Heart rate samples (bpm) within an exact [start_time, end_time) RFC3339 interval, e.g. an exercise session. Up to 1000 source samples; follow next_page_token with the same interval. Does not infer exercise context, resting heart rate or Xiaomi provenance."
     )]
-    #[tracing::instrument(skip(self, params), fields(tool = "heart_rate"))]
+    #[tracing::instrument(skip(self, params), fields(tool = "heart_rate"), err)]
     async fn heart_rate(
         &self,
         Parameters(params): Parameters<HeartRateParams>,
     ) -> std::result::Result<String, String> {
+        let started = Instant::now();
         let start = DateTime::parse_from_rfc3339(&params.start_time)
             .map_err(|_| "start_time must be RFC3339 with an offset".to_owned())?;
         let end = DateTime::parse_from_rfc3339(&params.end_time)
@@ -183,23 +325,36 @@ impl HealthMcpServer {
             start.to_rfc3339(),
             end.to_rfc3339()
         );
-        let _guard = self.credentials.lock().await;
-        google_auth::records(RecordKind::HeartRate, &filter, params.page_token.as_deref())
+        let result = self
+            .client
+            .records(
+                RecordKind::HeartRate,
+                &filter,
+                params.page_token.as_deref(),
+                params.reconciled.unwrap_or(false),
+            )
             .await
             .map(|output| output.to_string())
-            .map_err(display_error)
+            .map_err(display_error);
+        log_tool("heart_rate", 1, started, result.is_ok());
+        result
     }
 
     #[tool(
         name = "status",
         description = "Cached Google Health connection state; no health values and no network access."
     )]
-    #[tracing::instrument(skip(self), fields(tool = "status"))]
+    #[tracing::instrument(skip(self), fields(tool = "status"), err)]
     async fn status(&self) -> std::result::Result<String, String> {
-        let _guard = self.credentials.lock().await;
-        google_auth::cached_status()
+        let started = Instant::now();
+        let result = self
+            .client
+            .cached_status()
+            .await
             .map(|output| output.to_string())
-            .map_err(display_error)
+            .map_err(display_error);
+        log_tool("status", 0, started, result.is_ok());
+        result
     }
 }
 
@@ -210,11 +365,18 @@ pub(crate) async fn serve(
     listener: tokio::net::TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
+    serve_with(listener, HealthMcpServer::new()?, shutdown).await
+}
+
+async fn serve_with(
+    listener: tokio::net::TcpListener,
+    server: HealthMcpServer,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
     use rmcp::transport::streamable_http_server::{
         session::local::LocalSessionManager, StreamableHttpService,
     };
 
-    let server = HealthMcpServer::new();
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),
         LocalSessionManager::default().into(),
@@ -229,6 +391,21 @@ pub(crate) async fn serve(
     Ok(())
 }
 
+fn rollup_windows(start: NaiveDate, end: NaiveDate, metric: DailyMetric) -> usize {
+    let max_days = metric.max_window_days();
+    ((end - start).num_days() + max_days - 1) as usize / max_days as usize
+}
+
+fn log_tool(tool: &'static str, windows: usize, started: Instant, ok: bool) {
+    tracing::info!(
+        tool,
+        windows,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        ok,
+        "mcp tool completed"
+    );
+}
+
 fn parse_date(value: &str) -> std::result::Result<NaiveDate, String> {
     NaiveDate::parse_from_str(value, "%Y-%m-%d")
         .map_err(|_| format!("expected YYYY-MM-DD, got {value:?}"))
@@ -241,21 +418,74 @@ fn display_error(error: anyhow::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::google_health::GoogleHttp;
+    use axum::{body::to_bytes, extract::Request, http::StatusCode, routing::any, Json, Router};
     use rmcp::{
         model::{CallToolRequestParams, ClientInfo},
         transport::StreamableHttpClientTransport,
         ServiceExt,
     };
-    use serde_json::json;
+    use serde_json::{json, Value};
+    use std::{
+        path::PathBuf,
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            Arc, Mutex,
+        },
+    };
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "health-mcp-test-{}-{}",
+                std::process::id(),
+                TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn call_args(value: Value) -> serde_json::Map<String, Value> {
+        value.as_object().unwrap().clone()
+    }
+
+    fn text_json(result: &rmcp::model::CallToolResult) -> Value {
+        assert_ne!(result.is_error, Some(true));
+        let text = result.content[0].as_text().unwrap().text.as_str();
+        serde_json::from_str(text).unwrap()
+    }
 
     #[tokio::test]
-    async fn serves_daily_and_status_and_rejects_bad_dates() -> Result<()> {
+    async fn serves_all_tools_and_rejects_bad_dates() -> Result<()> {
+        let dir = TempDir::new();
+        let client_cfg = google_auth::GoogleClient::with_http(
+            dir.0.clone(),
+            Arc::new(GoogleHttp::mock("http://127.0.0.1:1")?),
+        );
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let url = format!("http://{}/mcp", listener.local_addr()?);
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(serve(listener, async {
-            let _ = shutdown_rx.await;
-        }));
+        let server = tokio::spawn(serve_with(
+            listener,
+            HealthMcpServer::with_client(client_cfg),
+            async {
+                let _ = shutdown_rx.await;
+            },
+        ));
         let client = ClientInfo::default()
             .serve(StreamableHttpClientTransport::from_uri(url))
             .await?;
@@ -270,8 +500,10 @@ mod tests {
         assert_eq!(
             names,
             [
+                "body",
                 "daily",
                 "daily_activity",
+                "daily_heart_rate",
                 "daily_spo2",
                 "exercise",
                 "heart_rate",
@@ -280,20 +512,35 @@ mod tests {
             ]
         );
 
-        // Rejected before any credential or network access.
-        let result = client
-            .call_tool(
-                CallToolRequestParams::new("daily").with_arguments(
-                    json!({"start_date": "2026/10/01", "end_date": "2026-10-02"})
-                        .as_object()
-                        .unwrap()
-                        .clone(),
-                ),
-            )
+        let status_res = client
+            .call_tool(CallToolRequestParams::new("status"))
             .await?;
-        assert_eq!(result.is_error, Some(true));
+        let status_json = text_json(&status_res);
+        assert_eq!(status_json["configured"], false);
+        assert_eq!(status_json["connection_state"], "not_configured");
 
+        // Rejected before any credential or network access.
         for (tool, arguments) in [
+            (
+                "daily",
+                json!({"start_date":"2026/10/01","end_date":"2026-10-02"}),
+            ),
+            (
+                "daily_heart_rate",
+                json!({"start_date":"2026-10-02","end_date":"2026-10-01"}),
+            ),
+            (
+                "daily_heart_rate",
+                json!({"start_date":"2026-01-01","end_date":"2026-10-01"}),
+            ),
+            (
+                "body",
+                json!({"metric":"weight","start_date":"2026/10/01","end_date":"2026-10-02"}),
+            ),
+            (
+                "body",
+                json!({"metric":"weight","start_date":"2026-10-01","end_date":"2999-01-01"}),
+            ),
             (
                 "sleep",
                 json!({"start_date":"2026/10/01","end_date":"2026-10-02"}),
@@ -324,10 +571,7 @@ mod tests {
             ),
         ] {
             let result = client
-                .call_tool(
-                    CallToolRequestParams::new(tool)
-                        .with_arguments(arguments.as_object().unwrap().clone()),
-                )
+                .call_tool(CallToolRequestParams::new(tool).with_arguments(call_args(arguments)))
                 .await?;
             assert_eq!(result.is_error, Some(true), "{tool} accepted invalid input");
         }
@@ -335,6 +579,169 @@ mod tests {
         client.cancel().await?;
         let _ = shutdown_tx.send(());
         server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn serves_configured_status_and_mocked_tools_end_to_end() -> Result<()> {
+        let uris = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mock_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let mock_base = format!("http://{}", mock_listener.local_addr()?);
+        let mock_app = Router::new().fallback(any({
+            let uris = uris.clone();
+            move |request: Request| {
+                let uris = uris.clone();
+                async move {
+                    let (parts, body) = request.into_parts();
+                    let _ = to_bytes(body, 1024 * 1024).await.unwrap();
+                    let uri = parts.uri.to_string();
+                    uris.lock().unwrap().push(uri.clone());
+                    if uri.contains("/steps/") {
+                        (StatusCode::OK, Json(json!({"rollupDataPoints":[
+                            {"civilStartTime":{"date":{"year":2026,"month":10,"day":10}},
+                             "civilEndTime":{"date":{"year":2026,"month":10,"day":11}},
+                             "steps":{"countSum":"2500"}}
+                        ]})))
+                    } else if uri.contains("/heart-rate/dataPoints:dailyRollUp") {
+                        (StatusCode::OK, Json(json!({"rollupDataPoints":[
+                            {"civilStartTime":{"date":{"year":2026,"month":10,"day":10}},
+                             "civilEndTime":{"date":{"year":2026,"month":10,"day":11}},
+                             "heartRate":{"beatsPerMinuteAvg":68.5,"beatsPerMinuteMin":52.0,"beatsPerMinuteMax":110.0}}
+                        ]})))
+                    } else if uri.contains("/weight/") {
+                        (StatusCode::OK, Json(json!({"dataPoints":[
+                            {"weight":{"sampleTime":{"physicalTime":"2026-10-10T08:00:00Z"},"weightGrams":72100}}
+                        ]})))
+                    } else if uri.contains("/height/") {
+                        (StatusCode::OK, Json(json!({"dataPoints":[
+                            {"height":{"sampleTime":{"physicalTime":"2026-10-10T08:00:00Z"},"heightMillimeters":"1760"}}
+                        ]})))
+                    } else if uri.contains("/body-fat/") {
+                        (StatusCode::OK, Json(json!({"dataPoints":[
+                            {"bodyFat":{"sampleTime":{"physicalTime":"2026-10-10T08:00:00Z"},"percentage":17.5}}
+                        ]})))
+                    } else if uri.contains("/sleep/dataPoints:reconcile") {
+                        (StatusCode::OK, Json(json!({"dataPoints":[
+                            {"dataPointName":"users/1/dataTypes/sleep/dataPoints/r1",
+                             "sleep":{"interval":{"startTime":"2026-10-09T23:00:00Z","endTime":"2026-10-10T07:00:00Z"},
+                             "summary":{"minutesAsleep":"450"}}}
+                        ]})))
+                    } else {
+                        (StatusCode::NOT_FOUND, Json(json!({})))
+                    }
+                }
+            }
+        }));
+        let mock_server =
+            tokio::spawn(async move { axum::serve(mock_listener, mock_app).await.unwrap() });
+
+        let dir = TempDir::new();
+        let auth_client = google_auth::GoogleClient::test_with_credentials(
+            dir.0.clone(),
+            &mock_base,
+            Some(Utc::now().timestamp() - 6 * 86_400),
+        )?;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let url = format!("http://{}/mcp", listener.local_addr()?);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(serve_with(
+            listener,
+            HealthMcpServer::with_client(auth_client),
+            async {
+                let _ = shutdown_rx.await;
+            },
+        ));
+        let client = ClientInfo::default()
+            .serve(StreamableHttpClientTransport::from_uri(url))
+            .await?;
+
+        let status = text_json(
+            &client
+                .call_tool(CallToolRequestParams::new("status"))
+                .await?,
+        );
+        assert_eq!(status["configured"], true);
+        assert_eq!(status["refresh_token_age_days"], 6);
+        assert_eq!(status["reauth_recommended"], true);
+
+        let steps = text_json(
+            &client
+                .call_tool(
+                    CallToolRequestParams::new("daily").with_arguments(call_args(json!({
+                        "start_date": "2026-10-10", "end_date": "2026-10-10"
+                    }))),
+                )
+                .await?,
+        );
+        assert_eq!(steps["days"][0]["steps"], 2500);
+
+        let hr = text_json(
+            &client
+                .call_tool(
+                    CallToolRequestParams::new("daily_heart_rate").with_arguments(call_args(
+                        json!({"start_date": "2026-10-10", "end_date": "2026-10-10"}),
+                    )),
+                )
+                .await?,
+        );
+        assert_eq!(hr["days"][0]["avg_bpm"], 68.5);
+
+        let weight = text_json(
+            &client
+                .call_tool(
+                    CallToolRequestParams::new("body").with_arguments(call_args(json!({
+                        "metric": "weight", "start_date": "2026-10-10", "end_date": "2026-10-10"
+                    }))),
+                )
+                .await?,
+        );
+        assert_eq!(weight["metric"], "weight");
+        assert_eq!(weight["records"][0]["weight_kg"], 72.1);
+
+        let height = text_json(
+            &client
+                .call_tool(
+                    CallToolRequestParams::new("body").with_arguments(call_args(json!({
+                        "metric": "height", "start_date": "2026-10-10", "end_date": "2026-10-10"
+                    }))),
+                )
+                .await?,
+        );
+        assert_eq!(height["metric"], "height");
+        assert_eq!(height["records"][0]["height_cm"], 176.0);
+
+        let body_fat = text_json(
+            &client
+                .call_tool(
+                    CallToolRequestParams::new("body").with_arguments(call_args(json!({
+                        "metric": "body_fat", "start_date": "2026-10-10", "end_date": "2026-10-10"
+                    }))),
+                )
+                .await?,
+        );
+        assert_eq!(body_fat["metric"], "body_fat");
+        assert_eq!(body_fat["records"][0]["body_fat_percent"], 17.5);
+
+        let sleep = text_json(
+            &client
+                .call_tool(
+                    CallToolRequestParams::new("sleep").with_arguments(call_args(json!({
+                        "start_date": "2026-10-10", "end_date": "2026-10-10", "reconciled": true
+                    }))),
+                )
+                .await?,
+        );
+        assert_eq!(sleep["records"][0]["summary"]["minutes_asleep"], 450);
+        assert!(uris
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|u| u.contains("/sleep/dataPoints:reconcile")));
+
+        client.cancel().await?;
+        let _ = shutdown_tx.send(());
+        server.await??;
+        mock_server.abort();
         Ok(())
     }
 }
