@@ -1,0 +1,22 @@
+# Runs the same checks as CI (fmt, clippy, tests) when anything under server/ is staged.
+repos:
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt --check
+        entry: bash -c 'cd server && cargo fmt --all -- --check'
+        language: system
+        files: ^server/
+        pass_filenames: false
+      - id: cargo-clippy
+        name: cargo clippy
+        entry: bash -c 'cd server && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings'
+        language: system
+        files: ^server/
+        pass_filenames: false
+      - id: cargo-test
+        name: cargo test
+        entry: bash -c 'cd server && cargo test --workspace --all-features --locked'
+        language: system
+        files: ^server/
+        pass_filenames: false
