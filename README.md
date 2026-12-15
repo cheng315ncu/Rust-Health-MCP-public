@@ -13,18 +13,51 @@ server/            Rust crate: health-mcp CLI and MCP server
 
 ## Quick Start
 
-To build and run from source:
+### Install a release
+
+Open [GitHub Releases](https://github.com/cheng315ncu/Rust-Health-MCP-public/releases/latest) and download **both** the `.tar.gz` archive and its matching `.tar.gz.sha256` file into the same directory. Use `uname -sm` to choose the archive:
+
+| System | Archive suffix |
+| --- | --- |
+| macOS (Apple silicon or Intel) | `macos-universal` |
+| Linux ARM64 (`aarch64`) | `linux-aarch64` |
+| Linux Intel/AMD (`x86_64`) | `linux-x86_64` |
+
+In the download directory, set `archive` to the exact filename you downloaded. Verify the checksum **before** extracting. The commands below install only if verification succeeds:
+
+```sh
+archive=health-mcp-v0.3.1-linux-x86_64.tar.gz
+shasum -a 256 -c "$archive.sha256" &&
+  tar -xzf "$archive" health-mcp &&
+  mkdir -p "$HOME/.local/bin" &&
+  install -m 755 health-mcp "$HOME/.local/bin/health-mcp"
+```
+
+On Linux, `sha256sum -c "$archive.sha256"` also works. If verification fails, stop and download both files again. Ensure `~/.local/bin` is on your `PATH` (for this shell: `export PATH="$HOME/.local/bin:$PATH"`).
+
+### Or build from source
+
+From the repository root with [rustup](https://rustup.rs/) installed:
 
 ```sh
 cd server
 cargo test --workspace --all-features --locked
 cargo install --path . --locked
-
-health-mcp google auth --client /absolute/path/to/client-desktop.json --reconsent
-health-mcp google status            # sanitized cached state (--online verifies live)
-health-mcp google probe             # check real-account availability (--compare-sources)
-health-mcp serve                    # http://127.0.0.1:8213/mcp (HEALTH_MCP_PORT)
 ```
+
+### Authorize Google Health and start the server
+
+1. In the [Google Cloud console](https://console.cloud.google.com/), enable the Google Health API for your project. Configure the OAuth consent screen and the [three read-only scopes](#auth--scopes). If the app is in Testing, add your Google account as a test user.
+2. Create an OAuth client of type **Desktop app**. Download its JSON file and keep it outside the repository. Replace the path below with the path to that file.
+3. Run `google auth` and approve access in the browser on the same machine. Add `--no-browser` to print the link if the browser doesn't open automatically.
+
+```sh
+health-mcp google auth --client /absolute/path/to/client-desktop.json
+health-mcp google status --online   # verify the connection
+health-mcp serve
+```
+
+Leave the server running and connect your MCP client using **Streamable HTTP** at `http://127.0.0.1:8213/mcp` (set `HEALTH_MCP_PORT` to change the port). Call `status` to check the cached state without reading measurements. Optionally run `health-mcp google probe` to check which data is available for your account.
 
 The server reads Google Health live and caches no health measurements. OAuth credentials and private probe reports live outside the checkout in `~/.health-mcp/google-health/` (override with `GOOGLE_HEALTH_CONFIG_DIR`) with `0700`/`0600` permissions.
 
