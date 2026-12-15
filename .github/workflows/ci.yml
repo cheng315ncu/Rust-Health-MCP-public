@@ -19,7 +19,7 @@ jobs:
           - name: check
             runner: ubuntu-latest
           - name: check-macos
-            runner: macos-15
+            runner: macos-26-intel
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
