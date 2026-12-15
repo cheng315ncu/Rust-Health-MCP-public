@@ -421,7 +421,7 @@ mod tests {
     use crate::google_health::GoogleHttp;
     use axum::{body::to_bytes, extract::Request, http::StatusCode, routing::any, Json, Router};
     use rmcp::{
-        model::{CallToolRequestParams, ClientInfo},
+        model::{CallToolRequestParams, ClientConfig},
         transport::StreamableHttpClientTransport,
         ServiceExt,
     };
@@ -486,7 +486,7 @@ mod tests {
                 let _ = shutdown_rx.await;
             },
         ));
-        let client = ClientInfo::default()
+        let client = ClientConfig::default()
             .serve(StreamableHttpClientTransport::from_uri(url))
             .await?;
 
@@ -651,7 +651,7 @@ mod tests {
                 let _ = shutdown_rx.await;
             },
         ));
-        let client = ClientInfo::default()
+        let client = ClientConfig::default()
             .serve(StreamableHttpClientTransport::from_uri(url))
             .await?;
 

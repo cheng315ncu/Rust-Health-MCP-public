@@ -9,16 +9,35 @@ permissions:
   contents: read
 
 jobs:
-  # The job name is the required status check on main; renaming it breaks the ruleset.
   check:
-    runs-on: ubuntu-latest
+    # Keep the Linux job's exact name for the required status check on main.
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: check
+            runner: ubuntu-latest
+          - name: check-macos
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
     defaults:
       run:
         working-directory: server
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Toolchain
-        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+        run: rustup toolchain install --no-self-update
+      - name: Check RustSec advisories
+        if: runner.os == 'Linux'
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: server/Cargo.toml
+          arguments: --all-features --locked
+          # chrono has no maintained release; still fail on vulnerabilities and unsoundness.
+          command: check --warn unmaintained advisories
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
