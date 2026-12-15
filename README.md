@@ -1,0 +1,92 @@
+# Rust-Health-MCP
+
+Device-agnostic health data source for multiple wearables, served over MCP via the [Google Health API v4](https://developers.google.com/health).
+
+```text
+server/            Rust crate: health-mcp CLI and MCP server
+  src/main.rs        CLI commands and loopback server startup
+  src/mcp.rs         MCP tool definitions and input validation
+  src/google_auth.rs OAuth, credential store, tool data assembly
+  src/google_health.rs, src/google_health/data.rs
+                     Google Health HTTP client and response mapping
+```
+
+## Quick Start
+
+To build and run from source:
+
+```sh
+cd server
+cargo test --workspace --all-features --locked
+cargo install --path . --locked
+
+health-mcp google auth --client /absolute/path/to/client-desktop.json --reconsent
+health-mcp google status            # sanitized cached state (--online verifies live)
+health-mcp google probe             # check real-account availability (--compare-sources)
+health-mcp serve                    # http://127.0.0.1:8213/mcp (HEALTH_MCP_PORT)
+```
+
+The server reads Google Health live and caches no health measurements. OAuth credentials and private probe reports live outside the checkout in `~/.health-mcp/google-health/` (override with `GOOGLE_HEALTH_CONFIG_DIR`) with `0700`/`0600` permissions.
+
+> **Loopback only:** The HTTP MCP endpoint binds `127.0.0.1` with no authentication. Responses contain private health measurements and should only be exposed to local clients.
+
+## MCP Tools
+
+| Tool | Arguments | Output |
+| --- | --- | --- |
+| `daily` | `start_date`, `end_date` | Daily step totals (`steps`, `presence`, `complete`) |
+| `daily_activity` | `start_date`, `end_date` | Daily `distance_meters`, `active_calories_kcal`, `total_calories_kcal`, `complete` |
+| `daily_heart_rate` | `start_date`, `end_date` | Daily heart rate rollups (`avg_bpm`, `min_bpm`, `max_bpm`, `complete`) |
+| `sleep` | `start_date`, `end_date`, `page_token?`, `reconciled?` | Sessions, stages, and minute summaries selected by local **wake date** |
+| `exercise` | `start_date`, `end_date`, `page_token?`, `reconciled?` | Sessions selected by local **start date** with calorie, distance, step, and avg-HR summaries |
+| `daily_spo2` | `start_date`, `end_date`, `page_token?`, `reconciled?` | Daily SpO₂ `average_percent`, confidence bounds, and std dev by local date |
+| `body` | `metric` (`weight` \| `height` \| `body_fat`), `start_date`, `end_date`, `page_token?`, `reconciled?` | Body measurements (`weight_kg`, `height_cm`, or `body_fat_percent`) by local date |
+| `heart_rate` | `start_time`, `end_time`, `page_token?`, `reconciled?` | Timestamped bpm samples; pass an exercise interval to fetch workout HR |
+| `status` | none | Sanitized cached connection state, per-scope grant flags, and refresh token age warning |
+
+Example calls:
+
+```json
+{"name":"sleep","arguments":{"start_date":"2026-10-09","end_date":"2026-10-15"}}
+{"name":"heart_rate","arguments":{"start_time":"2026-10-09T14:00:00+08:00","end_time":"2026-10-09T15:00:00+08:00"}}
+```
+
+## Data Contract
+
+- **Date & time bounds:** Date tools take inclusive `YYYY-MM-DD`, at most **92 days**, ending no later than today. `heart_rate` takes a closed-open `[start_time, end_time)` RFC3339 interval with explicit offsets, at most **14 days**, ending no later than now.
+- **Missing vs zero:** Missing daily measurements stay `null`; recorded zeros stay `0`. Today has `complete: false`.
+- **Units & semantics:** Active calories are included in total calories (never add them). Exercise summaries keep wire units (`distance_millimeters`, `calories_kcal`); `active_duration` is a protobuf duration string (e.g. `"123.5s"`). `body` projects `weight_kg`, `height_cm`, and `body_fat_percent` (notes omitted). SpO₂ `lower_bound_percent`/`upper_bound_percent` are API confidence bounds, not min/max readings; days without a record are omitted.
+- **Pagination & windows:** `sleep`, `exercise`, `daily_spo2`, and `body` return up to **25** records per page; `heart_rate` returns up to **1000**. When `has_more` is `true`, pass `next_page_token` as `page_token` with the same range. Empty pages mean no records, not zero values. Daily rollups use 90-day windows (14 days for `total-calories` and `daily_heart_rate`), with a 180s deadline and bounded concurrency.
+- **Sources & privacy:** Daily aggregates use Google Health's reconciled `all-sources` family. Record tools default to raw `dataPoints.list` across all connected apps/devices (`reconciled: false`) — do not sum overlapping sessions or assume Xiaomi Watch 2 provenance; pass `reconciled: true` to query `dataPoints:reconcile` with `all-sources`. Account IDs, source IDs, and raw metadata are stripped.
+
+## Auth & Scopes
+
+`google auth` uses PKCE (S256), `access_type=offline`, and a one-time loopback callback in the system browser, requesting three read-only scopes:
+
+- `googlehealth.activity_and_fitness.readonly` — `daily`, `daily_activity`, `exercise`
+- `googlehealth.sleep.readonly` — `sleep`
+- `googlehealth.health_metrics_and_measurements.readonly` — `heart_rate`, `daily_heart_rate`, `daily_spo2`, `body`
+
+`status` reports `activity_scope_granted`, `sleep_scope_granted`, `health_metrics_scope_granted`, `refresh_token_age_days`, and `reauth_recommended` (`true` when age >= 6 days; this warns about the 7-day refresh-token expiry of OAuth clients in Testing mode, so ignore it for a Production client). Missing scopes require `google auth --reconsent`; expired or revoked tokens always return an error, never empty data. Use `google disconnect` to disable local access and revoke tokens.
+
+## Limitations
+
+Data reaches this server via **Mi Fitness → Health Connect → Google Health → `health-mcp`** (official, scoped, revocable — no unofficial Xiaomi cloud client):
+
+- **Coverage:** Only types Mi Fitness writes to Health Connect and Google Health exposes. Run `google probe` to check availability for your account. Mi-specific metrics (stress, GPS routes, per-second workout detail) are omitted, never estimated.
+- **Freshness:** Watch → Mi Fitness and phone Health Connect → Google Health syncs must both complete before today's data appears.
+- **Testing OAuth expiry:** While the Google OAuth app is in Testing mode, refresh tokens expire after ~7 days. Run `google auth --reconsent` when `status` reports `needs_authorization`.
+
+## References
+
+- [users.dataTypes.dataPoints.list](https://developers.google.com/health/reference/rest/v4/users.dataTypes.dataPoints/list)
+- [users.dataTypes.dataPoints.reconcile](https://developers.google.com/health/reference/rest/v4/users.dataTypes.dataPoints/reconcile)
+- [users.dataTypes.dataPoints](https://developers.google.com/health/reference/rest/v4/users.dataTypes.dataPoints)
+- [users.dataTypes.dataPoints.dailyRollUp](https://developers.google.com/health/reference/rest/v4/users.dataTypes.dataPoints/dailyRollUp)
+- [HeartRateRollupValue](https://developers.google.com/health/reference/rest/v4/HeartRateRollupValue)
+- [users.getIdentity](https://developers.google.com/health/reference/rest/v4/users/getIdentity)
+- [Google Health OAuth Scopes](https://developers.google.com/health/scopes)
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).

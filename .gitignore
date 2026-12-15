@@ -2,6 +2,14 @@
 server/target/
 .env
 
+# Private handoff notes and local reports
+/doc/HANDOFF.md
+/doc/network-report.html
+/*_DRIFT_REPORT.md
+client-desktop*.json
+credentials.json
+*-values.json
+
 # Local agent and editor tool state
 .codegraph/
 .cursor/
