@@ -9,7 +9,7 @@ name = "health-mcp"
 path = "src/main.rs"
 
 [dependencies]
-rmcp = { version = "1.5", features = [
+rmcp = { version = "2.1", features = [
     "server",
     "transport-streamable-http-server",
     "transport-streamable-http-server-session",
@@ -30,7 +30,7 @@ reqwest = { version = "0.13.4", default-features = false, features = ["rustls", 
 libc = "0.2"
 
 [dev-dependencies]
-rmcp = { version = "1.5", features = ["client", "transport-streamable-http-client-reqwest"] }
+rmcp = { version = "2.1", features = ["client", "transport-streamable-http-client-reqwest"] }
 
 [profile.release]
 codegen-units = 1
