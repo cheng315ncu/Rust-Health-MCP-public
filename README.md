@@ -26,7 +26,7 @@ Open [GitHub Releases](https://github.com/cheng315ncu/Rust-Health-MCP-public/rel
 In the download directory, set `archive` to the exact filename you downloaded. Verify the checksum **before** extracting. The commands below install only if verification succeeds:
 
 ```sh
-archive=health-mcp-v0.3.1-linux-x86_64.tar.gz
+archive=health-mcp-v0.4.0-linux-x86_64.tar.gz
 shasum -a 256 -c "$archive.sha256" &&
   tar -xzf "$archive" health-mcp &&
   mkdir -p "$HOME/.local/bin" &&
@@ -85,6 +85,8 @@ Example calls:
 ```
 
 ## Data Contract
+
+All nine tools advertise an `outputSchema`. Successful calls return the same JSON object in `structuredContent` and as a text block for clients that read `content`.
 
 - **Date & time bounds:** Date tools take inclusive `YYYY-MM-DD`, at most **92 days**, ending no later than today. `heart_rate` takes a closed-open `[start_time, end_time)` RFC3339 interval with explicit offsets, at most **14 days**, ending no later than now.
 - **Missing vs zero:** Missing daily measurements stay `null`; recorded zeros stay `0`. Today has `complete: false`.
