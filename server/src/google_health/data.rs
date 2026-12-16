@@ -9,7 +9,7 @@ struct ListResponse {
     next_page_token: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all(deserialize = "camelCase"))]
 struct Interval {
     start_time: String,
@@ -45,9 +45,9 @@ fn optional_count<'de, D: serde::Deserializer<'de>>(
         .transpose()
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all(deserialize = "camelCase"))]
-struct Sleep {
+pub(crate) struct Sleep {
     interval: Interval,
     #[serde(rename = "type")]
     sleep_type: Option<String>,
@@ -57,7 +57,7 @@ struct Sleep {
     metadata: Option<SleepMetadata>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all(deserialize = "camelCase"))]
 struct SleepStage {
     #[serde(flatten)]
@@ -66,7 +66,7 @@ struct SleepStage {
     stage_type: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all(deserialize = "camelCase"))]
 struct SleepMetadata {
     processed: Option<bool>,
@@ -74,7 +74,7 @@ struct SleepMetadata {
     nap: Option<bool>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all(deserialize = "camelCase"))]
 struct SleepSummary {
     #[serde(default, deserialize_with = "optional_count")]
@@ -91,7 +91,7 @@ struct SleepSummary {
     stages_summary: Vec<StageSummary>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 struct StageSummary {
     #[serde(rename = "type")]
     stage_type: String,
@@ -101,9 +101,9 @@ struct StageSummary {
     count: Option<i64>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all(deserialize = "camelCase"))]
-struct Exercise {
+pub(crate) struct Exercise {
     interval: Interval,
     exercise_type: String,
     display_name: Option<String>,
@@ -111,7 +111,7 @@ struct Exercise {
     metrics_summary: Option<ExerciseSummary>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all(deserialize = "camelCase"))]
 struct ExerciseSummary {
     calories_kcal: Option<f64>,
@@ -122,9 +122,9 @@ struct ExerciseSummary {
     average_heart_rate_beats_per_minute: Option<i64>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all(deserialize = "camelCase"))]
-struct HeartRate {
+pub(crate) struct HeartRate {
     sample_time: SampleTime,
     #[serde(default, deserialize_with = "optional_count")]
     beats_per_minute: Option<i64>,
@@ -143,7 +143,7 @@ struct DailyOxygenSaturation {
 }
 
 impl DailyOxygenSaturation {
-    fn project(self) -> Result<Value> {
+    fn project(self) -> Result<Oxygen> {
         let date = NaiveDate::from_ymd_opt(self.date.year, self.date.month, self.date.day)
             .context("invalid civil date")?;
         let percent = |value: Option<f64>| {
@@ -165,15 +165,19 @@ impl DailyOxygenSaturation {
         if lower.is_some_and(|l| l > average) || upper.is_some_and(|u| u < average) {
             bail!("SpO2 bounds do not contain the average");
         }
-        Ok(json!({"date":date, "average_percent":average,
-            "lower_bound_percent":lower, "upper_bound_percent":upper,
-            "standard_deviation_percent":percent(self.standard_deviation_percentage)?}))
+        Ok(Oxygen {
+            date,
+            average_percent: average,
+            lower_bound_percent: lower,
+            upper_bound_percent: upper,
+            standard_deviation_percent: percent(self.standard_deviation_percentage)?,
+        })
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all(deserialize = "camelCase"))]
-struct SampleTime {
+pub(crate) struct SampleTime {
     physical_time: String,
     utc_offset: Option<String>,
 }
@@ -200,14 +204,157 @@ struct BodyFatRecord {
     percentage: f64,
 }
 
-pub(crate) fn parse_records(
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct Oxygen {
+    date: NaiveDate,
+    average_percent: f64,
+    lower_bound_percent: Option<f64>,
+    upper_bound_percent: Option<f64>,
+    standard_deviation_percent: Option<f64>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(untagged)]
+pub(crate) enum BodyMeasurement {
+    Weight {
+        sample_time: SampleTime,
+        weight_kg: f64,
+    },
+    Height {
+        sample_time: SampleTime,
+        height_cm: f64,
+    },
+    BodyFat {
+        sample_time: SampleTime,
+        body_fat_percent: f64,
+    },
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct RecordPage<T> {
+    source: &'static str,
+    records: Vec<T>,
+    has_more: bool,
+    pub(crate) next_page_token: Option<String>,
+}
+
+pub(crate) trait Record: Sized {
+    fn parse(kind: RecordKind, payload: Value) -> Result<Self>;
+}
+
+impl Record for Sleep {
+    fn parse(_: RecordKind, payload: Value) -> Result<Self> {
+        let sleep: Sleep = serde_json::from_value(payload)?;
+        sleep.interval.validate()?;
+        for stage in &sleep.stages {
+            stage.interval.validate()?;
+            if DateTime::parse_from_rfc3339(&stage.interval.start_time)?
+                < DateTime::parse_from_rfc3339(&sleep.interval.start_time)?
+                || DateTime::parse_from_rfc3339(&stage.interval.end_time)?
+                    > DateTime::parse_from_rfc3339(&sleep.interval.end_time)?
+            {
+                bail!("sleep stage outside session");
+            }
+        }
+        Ok(sleep)
+    }
+}
+
+impl Record for Exercise {
+    fn parse(_: RecordKind, payload: Value) -> Result<Self> {
+        let exercise: Exercise = serde_json::from_value(payload)?;
+        exercise.interval.validate()?;
+        if let Some(duration) = &exercise.active_duration {
+            let seconds = duration
+                .strip_suffix('s')
+                .and_then(|s| s.parse::<f64>().ok());
+            if !seconds.is_some_and(|s| s.is_finite() && s >= 0.0) {
+                bail!("invalid active duration");
+            }
+        }
+        if let Some(metrics) = &exercise.metrics_summary {
+            for value in [metrics.calories_kcal, metrics.distance_millimeters]
+                .into_iter()
+                .flatten()
+            {
+                if !value.is_finite() || value < 0.0 {
+                    bail!("invalid exercise measurement");
+                }
+            }
+        }
+        Ok(exercise)
+    }
+}
+
+impl Record for HeartRate {
+    fn parse(_: RecordKind, payload: Value) -> Result<Self> {
+        let heart_rate: HeartRate = serde_json::from_value(payload)?;
+        DateTime::parse_from_rfc3339(&heart_rate.sample_time.physical_time)?;
+        if !heart_rate.beats_per_minute.is_some_and(|n| n > 0) {
+            bail!("missing or invalid heart rate");
+        }
+        Ok(heart_rate)
+    }
+}
+
+impl Record for Oxygen {
+    fn parse(_: RecordKind, payload: Value) -> Result<Self> {
+        serde_json::from_value::<DailyOxygenSaturation>(payload)?.project()
+    }
+}
+
+impl Record for BodyMeasurement {
+    fn parse(kind: RecordKind, payload: Value) -> Result<Self> {
+        Ok(match kind {
+            RecordKind::Weight => {
+                let weight: WeightRecord = serde_json::from_value(payload)?;
+                DateTime::parse_from_rfc3339(&weight.sample_time.physical_time)?;
+                if !(weight.weight_grams > 0.0 && weight.weight_grams <= 1_000_000.0) {
+                    bail!("invalid weight");
+                }
+                Self::Weight {
+                    sample_time: weight.sample_time,
+                    weight_kg: weight.weight_grams / 1000.0,
+                }
+            }
+            RecordKind::Height => {
+                let height: HeightRecord = serde_json::from_value(payload)?;
+                DateTime::parse_from_rfc3339(&height.sample_time.physical_time)?;
+                let mm = height
+                    .height_millimeters
+                    .filter(|mm| (1..=3000).contains(mm))
+                    .context("missing or invalid height")?;
+                Self::Height {
+                    sample_time: height.sample_time,
+                    height_cm: mm as f64 / 10.0,
+                }
+            }
+            RecordKind::BodyFat => {
+                let body_fat: BodyFatRecord = serde_json::from_value(payload)?;
+                DateTime::parse_from_rfc3339(&body_fat.sample_time.physical_time)?;
+                if !body_fat.percentage.is_finite() || !(0.0..=100.0).contains(&body_fat.percentage)
+                {
+                    bail!("invalid body fat percentage");
+                }
+                Self::BodyFat {
+                    sample_time: body_fat.sample_time,
+                    body_fat_percent: body_fat.percentage,
+                }
+            }
+
+            _ => bail!("invalid body metric"),
+        })
+    }
+}
+
+pub(crate) fn parse_records<T: Record>(
     bytes: &[u8],
     kind: RecordKind,
-) -> std::result::Result<Value, ApiError> {
+) -> std::result::Result<RecordPage<T>, ApiError> {
     parse_records_inner(bytes, kind).map_err(|_| ApiError::InvalidResponse)
 }
 
-fn parse_records_inner(bytes: &[u8], kind: RecordKind) -> Result<Value> {
+fn parse_records_inner<T: Record>(bytes: &[u8], kind: RecordKind) -> Result<RecordPage<T>> {
     let response: ListResponse = GoogleHttp::decode(bytes)?;
     let limit = if matches!(kind, RecordKind::HeartRate) {
         1000
@@ -223,96 +370,23 @@ fn parse_records_inner(bytes: &[u8], kind: RecordKind) -> Result<Value> {
         bail!("invalid list page");
     }
     let mut records = Vec::new();
-    for point in response.data_points {
+    for mut point in response.data_points {
         let payload = point
-            .get(kind.wire_field())
+            .get_mut(kind.wire_field())
             .context("missing record payload")?
-            .clone();
-        let record = match kind {
-            RecordKind::Sleep => {
-                let sleep: Sleep = serde_json::from_value(payload)?;
-                sleep.interval.validate()?;
-                for stage in &sleep.stages {
-                    stage.interval.validate()?;
-                    if DateTime::parse_from_rfc3339(&stage.interval.start_time)?
-                        < DateTime::parse_from_rfc3339(&sleep.interval.start_time)?
-                        || DateTime::parse_from_rfc3339(&stage.interval.end_time)?
-                            > DateTime::parse_from_rfc3339(&sleep.interval.end_time)?
-                    {
-                        bail!("sleep stage outside session");
-                    }
-                }
-                serde_json::to_value(sleep)?
-            }
-            RecordKind::Exercise => {
-                let exercise: Exercise = serde_json::from_value(payload)?;
-                exercise.interval.validate()?;
-                if let Some(duration) = &exercise.active_duration {
-                    let seconds = duration
-                        .strip_suffix('s')
-                        .and_then(|s| s.parse::<f64>().ok());
-                    if !seconds.is_some_and(|s| s.is_finite() && s >= 0.0) {
-                        bail!("invalid active duration");
-                    }
-                }
-                if let Some(metrics) = &exercise.metrics_summary {
-                    for value in [metrics.calories_kcal, metrics.distance_millimeters]
-                        .into_iter()
-                        .flatten()
-                    {
-                        if !value.is_finite() || value < 0.0 {
-                            bail!("invalid exercise measurement");
-                        }
-                    }
-                }
-                serde_json::to_value(exercise)?
-            }
-            RecordKind::HeartRate => {
-                let heart_rate: HeartRate = serde_json::from_value(payload)?;
-                DateTime::parse_from_rfc3339(&heart_rate.sample_time.physical_time)?;
-                if !heart_rate.beats_per_minute.is_some_and(|n| n > 0) {
-                    bail!("missing or invalid heart rate");
-                }
-                serde_json::to_value(heart_rate)?
-            }
-            RecordKind::DailyOxygenSaturation => {
-                serde_json::from_value::<DailyOxygenSaturation>(payload)?.project()?
-            }
-            RecordKind::Weight => {
-                let weight: WeightRecord = serde_json::from_value(payload)?;
-                DateTime::parse_from_rfc3339(&weight.sample_time.physical_time)?;
-                if !(weight.weight_grams > 0.0 && weight.weight_grams <= 1_000_000.0) {
-                    bail!("invalid weight");
-                }
-                json!({"sample_time": weight.sample_time, "weight_kg": weight.weight_grams / 1000.0})
-            }
-            RecordKind::Height => {
-                let height: HeightRecord = serde_json::from_value(payload)?;
-                DateTime::parse_from_rfc3339(&height.sample_time.physical_time)?;
-                let mm = height
-                    .height_millimeters
-                    .filter(|mm| (1..=3000).contains(mm))
-                    .context("missing or invalid height")?;
-                json!({"sample_time": height.sample_time, "height_cm": mm as f64 / 10.0})
-            }
-            RecordKind::BodyFat => {
-                let body_fat: BodyFatRecord = serde_json::from_value(payload)?;
-                DateTime::parse_from_rfc3339(&body_fat.sample_time.physical_time)?;
-                if !body_fat.percentage.is_finite() || !(0.0..=100.0).contains(&body_fat.percentage)
-                {
-                    bail!("invalid body fat percentage");
-                }
-                json!({"sample_time": body_fat.sample_time, "body_fat_percent": body_fat.percentage})
-            }
-        };
-        records.push(record);
+            .take();
+        records.push(T::parse(kind, payload)?);
     }
-    let next = response.next_page_token.filter(|t| !t.is_empty());
-    Ok(json!({"source":"google-health", "records":records,
-        "has_more":next.is_some(), "next_page_token":next}))
+    let next_page_token = response.next_page_token.filter(|t| !t.is_empty());
+    Ok(RecordPage {
+        source: "google-health",
+        records,
+        has_more: next_page_token.is_some(),
+        next_page_token,
+    })
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub(crate) struct DayHeartRate {
     pub(crate) date: NaiveDate,
     pub(crate) avg_bpm: Option<f64>,
@@ -329,11 +403,10 @@ struct HeartRateRollupValue {
 }
 
 fn parse_rollup_map(
-    bytes: &[u8],
+    response: Value,
     start: NaiveDate,
     end: NaiveDate,
 ) -> Result<BTreeMap<NaiveDate, Value>> {
-    let response: Value = GoogleHttp::decode(bytes)?;
     let points = response
         .get("rollupDataPoints")
         .cloned()
@@ -366,17 +439,18 @@ pub(crate) fn parse_activity(
     start: NaiveDate,
     end: NaiveDate,
 ) -> std::result::Result<Vec<Option<f64>>, ApiError> {
-    parse_activity_inner(bytes, metric, start, end).map_err(|_| ApiError::InvalidResponse)
+    parse_activity_inner(GoogleHttp::decode(bytes)?, metric, start, end)
+        .map_err(|_| ApiError::InvalidResponse)
 }
 
 fn parse_activity_inner(
-    bytes: &[u8],
+    response: Value,
     metric: DailyMetric,
     start: NaiveDate,
     end: NaiveDate,
 ) -> Result<Vec<Option<f64>>> {
     let (field, sum_field) = metric.wire_field();
-    let mut points = parse_rollup_map(bytes, start, end)?;
+    let mut points = parse_rollup_map(response, start, end)?;
     let mut days = BTreeMap::new();
     for (date, point) in points.iter_mut() {
         let value = match point.get(field) {
@@ -418,15 +492,16 @@ pub(crate) fn parse_daily_heart_rate(
     start: NaiveDate,
     end: NaiveDate,
 ) -> std::result::Result<Vec<DayHeartRate>, ApiError> {
-    parse_daily_heart_rate_inner(bytes, start, end).map_err(|_| ApiError::InvalidResponse)
+    parse_daily_heart_rate_inner(GoogleHttp::decode(bytes)?, start, end)
+        .map_err(|_| ApiError::InvalidResponse)
 }
 
 fn parse_daily_heart_rate_inner(
-    bytes: &[u8],
+    response: Value,
     start: NaiveDate,
     end: NaiveDate,
 ) -> Result<Vec<DayHeartRate>> {
-    let mut points = parse_rollup_map(bytes, start, end)?;
+    let mut points = parse_rollup_map(response, start, end)?;
     let mut rows = Vec::new();
     for day in 0..(end - start).num_days() {
         let date = start + chrono::Duration::days(day);
@@ -469,6 +544,20 @@ fn parse_daily_heart_rate_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_records(bytes: &[u8], kind: RecordKind) -> std::result::Result<Value, ApiError> {
+        Ok(match kind {
+            RecordKind::Sleep => json!(super::parse_records::<Sleep>(bytes, kind)?),
+            RecordKind::Exercise => json!(super::parse_records::<Exercise>(bytes, kind)?),
+            RecordKind::HeartRate => json!(super::parse_records::<HeartRate>(bytes, kind)?),
+            RecordKind::DailyOxygenSaturation => {
+                json!(super::parse_records::<Oxygen>(bytes, kind)?)
+            }
+            RecordKind::Weight | RecordKind::Height | RecordKind::BodyFat => {
+                json!(super::parse_records::<BodyMeasurement>(bytes, kind)?)
+            }
+        })
+    }
 
     fn interval() -> Value {
         json!({"startTime":"2026-10-10T17:00:00Z", "endTime":"2026-10-11T01:00:00Z",

@@ -57,12 +57,7 @@ async fn run(cli: Cli) -> Result<()> {
                 .await
                 .with_context(|| format!("cannot bind 127.0.0.1:{port}"))?;
             tracing::info!(port, "serving MCP on http://127.0.0.1:{port}/mcp");
-            mcp::serve(listener, async {
-                if let Err(error) = shutdown_signal().await {
-                    tracing::warn!(error = %format!("{error:#}"), "signal handler failed");
-                }
-            })
-            .await
+            mcp::serve(listener, shutdown_signal()).await
         }
     }
 }

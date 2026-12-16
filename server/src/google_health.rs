@@ -6,10 +6,11 @@ use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use clap::ValueEnum;
 use reqwest::{Client, RequestBuilder, StatusCode};
+use rmcp::schemars::{self, JsonSchema};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 
-mod data;
+pub(crate) mod data;
 pub(crate) use data::{parse_activity, parse_daily_heart_rate, parse_records};
 
 pub(crate) const ACTIVITY_SCOPE: &str =
@@ -119,6 +120,19 @@ pub(crate) enum RecordKind {
 }
 
 impl RecordKind {
+    pub(crate) fn filter(self, start: impl fmt::Display, end: impl fmt::Display) -> String {
+        let field = match self {
+            Self::Sleep => "sleep.interval.civil_end_time",
+            Self::Exercise => "exercise.interval.civil_start_time",
+            Self::DailyOxygenSaturation => "daily_oxygen_saturation.date",
+            Self::Weight => "weight.sample_time.civil_time",
+            Self::Height => "height.sample_time.civil_time",
+            Self::BodyFat => "body_fat.sample_time.civil_time",
+            Self::HeartRate => "heart_rate.sample_time.physical_time",
+        };
+        format!(r#"{field} >= "{start}" AND {field} < "{end}""#)
+    }
+
     fn data_type(self) -> &'static str {
         match self {
             Self::Sleep => "sleep",
@@ -456,7 +470,7 @@ fn rollup_request(
     )
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub(crate) struct DaySteps {
     pub(crate) date: NaiveDate,
     pub(crate) steps: Option<i64>,

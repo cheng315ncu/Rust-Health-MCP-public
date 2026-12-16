@@ -1,16 +1,21 @@
 use std::{future::Future, time::Instant};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate};
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    schemars, tool, tool_handler, tool_router, ServerHandler,
+    schemars, tool, tool_handler, tool_router, Json, ServerHandler,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
-    google_auth,
-    google_health::{DailyMetric, RecordKind},
+    google_auth::{self, Activity, Daily, Status},
+    google_health::{
+        data::{
+            BodyMeasurement, DayHeartRate, Exercise, HeartRate, Oxygen, Record, RecordPage, Sleep,
+        },
+        DailyMetric, DaySteps, RecordKind,
+    },
 };
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -34,7 +39,7 @@ struct RecordParams {
     reconciled: Option<bool>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum BodyMetric {
     Weight,
@@ -43,14 +48,6 @@ enum BodyMetric {
 }
 
 impl BodyMetric {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Weight => "weight",
-            Self::Height => "height",
-            Self::BodyFat => "body_fat",
-        }
-    }
-
     fn record_kind(self) -> RecordKind {
         match self {
             Self::Weight => RecordKind::Weight,
@@ -88,6 +85,21 @@ struct HeartRateParams {
     reconciled: Option<bool>,
 }
 
+#[derive(Serialize, schemars::JsonSchema)]
+struct DatedRecords<T> {
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+    #[serde(flatten)]
+    page: RecordPage<T>,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+struct BodyRecords {
+    metric: BodyMetric,
+    #[serde(flatten)]
+    records: DatedRecords<BodyMeasurement>,
+}
+
 #[derive(Clone)]
 pub(crate) struct HealthMcpServer {
     client: google_auth::GoogleClient,
@@ -110,35 +122,27 @@ impl HealthMcpServer {
         }
     }
 
-    async fn dated_records(
+    async fn dated_records<T: Record>(
         &self,
         tool: &'static str,
         kind: RecordKind,
         params: RecordParams,
-    ) -> std::result::Result<serde_json::Value, String> {
+    ) -> std::result::Result<DatedRecords<T>, String> {
         let started = Instant::now();
         let start = parse_date(&params.start_date)?;
         let last = parse_date(&params.end_date)?;
-        let end = google_auth::date_range_end(start, last).map_err(display_error)?;
-        let field = match kind {
-            RecordKind::Sleep => "sleep.interval.civil_end_time",
-            RecordKind::Exercise => "exercise.interval.civil_start_time",
-            RecordKind::DailyOxygenSaturation => "daily_oxygen_saturation.date",
-            RecordKind::Weight => "weight.sample_time.civil_time",
-            RecordKind::Height => "height.sample_time.civil_time",
-            RecordKind::BodyFat => "body_fat.sample_time.civil_time",
-            RecordKind::HeartRate => unreachable!("heart rate uses physical timestamps"),
-        };
-        let filter = format!("{field} >= \"{start}\" AND {field} < \"{end}\"");
+        let end = google_auth::date_range_end(start, last, self.client.now().date_naive())
+            .map_err(display_error)?;
+        let filter = kind.filter(start, end);
         let reconciled = params.reconciled.unwrap_or(false);
         let result = self
             .client
             .records(kind, &filter, params.page_token.as_deref(), reconciled)
             .await
-            .map(|mut output| {
-                output["start_date"] = serde_json::json!(start);
-                output["end_date"] = serde_json::json!(last);
-                output
+            .map(|page| DatedRecords {
+                start_date: start,
+                end_date: last,
+                page,
             })
             .map_err(display_error);
         log_tool(tool, 1, started, result.is_ok());
@@ -156,16 +160,17 @@ impl HealthMcpServer {
     async fn daily(
         &self,
         Parameters(params): Parameters<DailyParams>,
-    ) -> std::result::Result<String, String> {
+    ) -> std::result::Result<Json<Daily<DaySteps>>, String> {
         let started = Instant::now();
         let start = parse_date(&params.start_date)?;
         let last = parse_date(&params.end_date)?;
-        let end = google_auth::date_range_end(start, last).map_err(display_error)?;
+        let end = google_auth::date_range_end(start, last, self.client.now().date_naive())
+            .map_err(display_error)?;
         let result = self
             .client
             .daily_steps(start, last)
             .await
-            .map(|output| output.to_string())
+            .map(Json)
             .map_err(display_error);
         log_tool(
             "daily",
@@ -184,16 +189,17 @@ impl HealthMcpServer {
     async fn daily_activity(
         &self,
         Parameters(params): Parameters<DailyParams>,
-    ) -> std::result::Result<String, String> {
+    ) -> std::result::Result<Json<Daily<Activity>>, String> {
         let started = Instant::now();
         let start = parse_date(&params.start_date)?;
         let last = parse_date(&params.end_date)?;
-        let end = google_auth::date_range_end(start, last).map_err(display_error)?;
+        let end = google_auth::date_range_end(start, last, self.client.now().date_naive())
+            .map_err(display_error)?;
         let result = self
             .client
             .daily_activity(start, last)
             .await
-            .map(|output| output.to_string())
+            .map(Json)
             .map_err(display_error);
         let windows = [
             DailyMetric::Distance,
@@ -215,16 +221,17 @@ impl HealthMcpServer {
     async fn daily_heart_rate(
         &self,
         Parameters(params): Parameters<DailyParams>,
-    ) -> std::result::Result<String, String> {
+    ) -> std::result::Result<Json<Daily<DayHeartRate>>, String> {
         let started = Instant::now();
         let start = parse_date(&params.start_date)?;
         let last = parse_date(&params.end_date)?;
-        let end = google_auth::date_range_end(start, last).map_err(display_error)?;
+        let end = google_auth::date_range_end(start, last, self.client.now().date_naive())
+            .map_err(display_error)?;
         let result = self
             .client
             .daily_heart_rate(start, last)
             .await
-            .map(|output| output.to_string())
+            .map(Json)
             .map_err(display_error);
         log_tool(
             "daily_heart_rate",
@@ -243,10 +250,10 @@ impl HealthMcpServer {
     async fn sleep(
         &self,
         Parameters(params): Parameters<RecordParams>,
-    ) -> std::result::Result<String, String> {
+    ) -> std::result::Result<Json<DatedRecords<Sleep>>, String> {
         self.dated_records("sleep", RecordKind::Sleep, params)
             .await
-            .map(|output| output.to_string())
+            .map(Json)
     }
 
     #[tool(
@@ -257,10 +264,10 @@ impl HealthMcpServer {
     async fn exercise(
         &self,
         Parameters(params): Parameters<RecordParams>,
-    ) -> std::result::Result<String, String> {
+    ) -> std::result::Result<Json<DatedRecords<Exercise>>, String> {
         self.dated_records("exercise", RecordKind::Exercise, params)
             .await
-            .map(|output| output.to_string())
+            .map(Json)
     }
 
     #[tool(
@@ -271,10 +278,10 @@ impl HealthMcpServer {
     async fn daily_spo2(
         &self,
         Parameters(params): Parameters<RecordParams>,
-    ) -> std::result::Result<String, String> {
+    ) -> std::result::Result<Json<DatedRecords<Oxygen>>, String> {
         self.dated_records("daily_spo2", RecordKind::DailyOxygenSaturation, params)
             .await
-            .map(|output| output.to_string())
+            .map(Json)
     }
 
     #[tool(
@@ -285,7 +292,7 @@ impl HealthMcpServer {
     async fn body(
         &self,
         Parameters(params): Parameters<BodyParams>,
-    ) -> std::result::Result<String, String> {
+    ) -> std::result::Result<Json<BodyRecords>, String> {
         let metric = params.metric;
         let record_params = RecordParams {
             start_date: params.start_date,
@@ -293,11 +300,10 @@ impl HealthMcpServer {
             page_token: params.page_token,
             reconciled: params.reconciled,
         };
-        let mut output = self
+        let records = self
             .dated_records("body", metric.record_kind(), record_params)
             .await?;
-        output["metric"] = serde_json::json!(metric.as_str());
-        Ok(output.to_string())
+        Ok(Json(BodyRecords { metric, records }))
     }
 
     #[tool(
@@ -308,23 +314,18 @@ impl HealthMcpServer {
     async fn heart_rate(
         &self,
         Parameters(params): Parameters<HeartRateParams>,
-    ) -> std::result::Result<String, String> {
+    ) -> std::result::Result<Json<RecordPage<HeartRate>>, String> {
         let started = Instant::now();
         let start = DateTime::parse_from_rfc3339(&params.start_time)
             .map_err(|_| "start_time must be RFC3339 with an offset".to_owned())?;
         let end = DateTime::parse_from_rfc3339(&params.end_time)
             .map_err(|_| "end_time must be RFC3339 with an offset".to_owned())?;
-        if end <= start || end > Utc::now() || end - start > chrono::Duration::days(14) {
+        if end <= start || end > self.client.now() || end - start > chrono::Duration::days(14) {
             return Err(
                 "interval must be positive, at most 14 days, and end at or before now".into(),
             );
         }
-        let field = "heart_rate.sample_time.physical_time";
-        let filter = format!(
-            "{field} >= \"{}\" AND {field} < \"{}\"",
-            start.to_rfc3339(),
-            end.to_rfc3339()
-        );
+        let filter = RecordKind::HeartRate.filter(start.to_rfc3339(), end.to_rfc3339());
         let result = self
             .client
             .records(
@@ -334,7 +335,7 @@ impl HealthMcpServer {
                 params.reconciled.unwrap_or(false),
             )
             .await
-            .map(|output| output.to_string())
+            .map(Json)
             .map_err(display_error);
         log_tool("heart_rate", 1, started, result.is_ok());
         result
@@ -345,13 +346,13 @@ impl HealthMcpServer {
         description = "Cached Google Health connection state; no health values and no network access."
     )]
     #[tracing::instrument(skip(self), fields(tool = "status"), err)]
-    async fn status(&self) -> std::result::Result<String, String> {
+    async fn status(&self) -> std::result::Result<Json<Status>, String> {
         let started = Instant::now();
         let result = self
             .client
             .cached_status()
             .await
-            .map(|output| output.to_string())
+            .map(Json)
             .map_err(display_error);
         log_tool("status", 0, started, result.is_ok());
         result
@@ -363,9 +364,23 @@ impl ServerHandler for HealthMcpServer {}
 
 pub(crate) async fn serve(
     listener: tokio::net::TcpListener,
-    shutdown: impl Future<Output = ()> + Send + 'static,
+    shutdown: impl Future<Output = Result<()>>,
 ) -> Result<()> {
-    serve_with(listener, HealthMcpServer::new()?, shutdown).await
+    let stop = std::sync::Arc::new(tokio::sync::Notify::new());
+    let server = serve_with(
+        listener,
+        HealthMcpServer::new()?,
+        stop.clone().notified_owned(),
+    );
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => result,
+        signal = shutdown => {
+            stop.notify_one();
+            server.await?;
+            signal
+        }
+    }
 }
 
 async fn serve_with(
@@ -466,7 +481,19 @@ mod tests {
     fn text_json(result: &rmcp::model::CallToolResult) -> Value {
         assert_ne!(result.is_error, Some(true));
         let text = result.content[0].as_text().unwrap().text.as_str();
-        serde_json::from_str(text).unwrap()
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(result.structured_content.as_ref(), Some(&parsed));
+        parsed
+    }
+
+    #[tokio::test]
+    async fn shutdown_failure_reaches_the_cli() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let error = serve(listener, async { anyhow::bail!("signal failed") })
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "signal failed");
+        Ok(())
     }
 
     #[tokio::test]
@@ -494,7 +521,17 @@ mod tests {
             .list_all_tools()
             .await?
             .into_iter()
-            .map(|tool| tool.name.to_string())
+            .map(|tool| {
+                let schema = tool.output_schema.as_ref().expect("tool output schema");
+                assert_eq!(schema["type"], "object", "{}", tool.name);
+                let key = match tool.name.as_ref() {
+                    "daily" | "daily_activity" | "daily_heart_rate" => "days",
+                    "status" => "configured",
+                    _ => "records",
+                };
+                assert!(schema["properties"].get(key).is_some(), "{}", tool.name);
+                tool.name.to_string()
+            })
             .collect();
         names.sort();
         assert_eq!(
@@ -608,6 +645,10 @@ mod tests {
                              "civilEndTime":{"date":{"year":2026,"month":10,"day":11}},
                              "heartRate":{"beatsPerMinuteAvg":68.5,"beatsPerMinuteMin":52.0,"beatsPerMinuteMax":110.0}}
                         ]})))
+                    } else if uri.contains("/exercise/") || uri.contains("/daily-oxygen-saturation/") || uri.contains("/heart-rate/") {
+                        (StatusCode::OK, Json(json!({"dataPoints":[]})))
+                    } else if uri.contains("dataPoints:dailyRollUp") {
+                        (StatusCode::OK, Json(json!({"rollupDataPoints":[]})))
                     } else if uri.contains("/weight/") {
                         (StatusCode::OK, Json(json!({"dataPoints":[
                             {"weight":{"sampleTime":{"physicalTime":"2026-10-10T08:00:00Z"},"weightGrams":72100}}
@@ -639,7 +680,7 @@ mod tests {
         let auth_client = google_auth::GoogleClient::test_with_credentials(
             dir.0.clone(),
             &mock_base,
-            Some(Utc::now().timestamp() - 6 * 86_400),
+            Some(google_auth::fixed_now().timestamp() - 6 * 86_400),
         )?;
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let url = format!("http://{}/mcp", listener.local_addr()?);
@@ -685,6 +726,27 @@ mod tests {
                 .await?,
         );
         assert_eq!(hr["days"][0]["avg_bpm"], 68.5);
+
+        let dates = json!({"start_date":"2026-10-10","end_date":"2026-10-10"});
+        for (name, args) in [
+            ("daily_activity", dates.clone()),
+            ("exercise", dates.clone()),
+            ("daily_spo2", dates),
+            (
+                "heart_rate",
+                json!({"start_time":"2026-10-10T00:00:00Z","end_time":"2026-10-10T01:00:00Z"}),
+            ),
+        ] {
+            let response = client
+                .call_tool(CallToolRequestParams::new(name).with_arguments(call_args(args)))
+                .await?;
+            let output = text_json(&response);
+            if name == "daily_activity" {
+                assert_eq!(output["days"][0]["complete"], true);
+            } else {
+                assert_eq!(output["records"], json!([]));
+            }
+        }
 
         let weight = text_json(
             &client
