@@ -9,7 +9,12 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
   build:
+    needs: verify
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -34,7 +39,16 @@ jobs:
           if [ "$RUNNER_OS" = macOS ]; then
             rustup target add aarch64-apple-darwin x86_64-apple-darwin
           fi
-      - name: Test
+      - name: Validate release version
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "health-mcp") | .version')
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo 'Release tag must match the Cargo package version' >&2
+            exit 1
+          fi
+          echo "ASSET_VERSION=v$version" >> "$GITHUB_ENV"
+      - name: Test native ARM build
+        if: runner.os == 'Linux' && runner.arch == 'ARM64'
         run: cargo test --workspace --all-features --locked
       - name: Build
         run: |
@@ -50,29 +64,67 @@ jobs:
             cp target/release/health-mcp ../dist/
           fi
           cd ../dist
-          name="health-mcp-${GITHUB_REF_NAME}-${{ matrix.asset }}.tar.gz"
+          name="health-mcp-${ASSET_VERSION}-${{ matrix.asset }}.tar.gz"
           tar czf "$name" health-mcp
           shasum -a 256 "$name" > "$name.sha256"
+          shasum -a 256 -c "$name.sha256"
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar xzf "$name" -C "$RUNNER_TEMP/unpacked"
+          cd "$RUNNER_TEMP/unpacked"
+          if [ "$RUNNER_OS" = macOS ]; then
+            lipo health-mcp -verify_arch arm64 x86_64
+          fi
+          "$GITHUB_WORKSPACE/scripts/ci-smoke.sh" ./health-mcp
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           if-no-files-found: error
           name: ${{ matrix.asset }}
           path: dist/health-mcp-*
 
+  smoke-apple-silicon:
+    needs: build
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-universal
+          path: dist
+      - name: Run the universal archive on Apple Silicon
+        working-directory: dist
+        run: |
+          test "$(uname -m)" = arm64
+          shasum -a 256 -c ./*.sha256
+          tar xzf ./*.tar.gz health-mcp
+          ../scripts/ci-smoke.sh ./health-mcp
+
   release:
     permissions:
       contents: write
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/')
+    needs: smoke-apple-silicon
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
+      - name: Verify complete artifact set
+        working-directory: dist
+        run: |
+          for asset in linux-aarch64 linux-x86_64 macos-universal; do
+            name="health-mcp-${GITHUB_REF_NAME}-${asset}.tar.gz"
+            test -s "$name"
+            sha256sum -c "$name.sha256"
+          done
+          test "$(find . -type f | wc -l)" -eq 6
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: >
           gh release create "$GITHUB_REF_NAME" dist/*
-          --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+          --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --verify-tag --generate-notes

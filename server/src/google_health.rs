@@ -593,6 +593,43 @@ pub(crate) fn parse_steps(bytes: &[u8], start: NaiveDate, end: NaiveDate) -> Res
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn stalled_and_truncated_responses_are_transient_and_client_recovers() -> Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let http = GoogleHttp::mock(&url)?;
+        let server = tokio::spawn(async move {
+            let (_stalled, _) = listener.accept().await?;
+            for body in ["x", "ok", "ok"] {
+                let (mut socket, _) = listener.accept().await?;
+                let mut headers = BufReader::new(&mut socket).lines();
+                while headers.next_line().await?.is_some_and(|s| !s.is_empty()) {}
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")
+                    .await?;
+                socket.write_all(body.as_bytes()).await?;
+                socket.shutdown().await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        let stalled = http
+            .send(
+                || http.client.get(&url).timeout(Duration::from_secs(1)),
+                false,
+            )
+            .await;
+        assert_eq!(stalled, Err(ApiError::Transient));
+        let get = || http.client.get(&url).timeout(Duration::from_secs(3));
+        assert_eq!(http.send(get, false).await, Err(ApiError::Transient));
+        assert_eq!(http.send(get, true).await?, b"ok");
+        // The peer closed the idle keep-alive socket. A later read must reconnect.
+        assert_eq!(http.send(get, true).await?, b"ok");
+        server.await??;
+        Ok(())
+    }
+
     #[test]
     fn wire_buckets_preserve_zero_unknown_and_order() -> Result<()> {
         let start = NaiveDate::from_ymd_opt(2026, 9, 30).unwrap();
