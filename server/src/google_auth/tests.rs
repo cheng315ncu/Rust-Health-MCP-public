@@ -611,6 +611,22 @@ async fn read_retry_is_bounded_and_permission_errors_are_not_retried() -> Result
 }
 
 #[tokio::test]
+async fn exhausted_transient_reads_do_not_poison_the_shared_client() -> Result<()> {
+    let mock = Mock::start(vec![
+        (StatusCode::BAD_GATEWAY, json!({})),
+        (StatusCode::SERVICE_UNAVAILABLE, json!({})),
+        (StatusCode::GATEWAY_TIMEOUT, json!({"message":"PRIVATE"})),
+        (StatusCode::OK, identity()),
+    ])
+    .await;
+    let http = GoogleHttp::mock(&mock.base)?;
+    assert_eq!(http.identity("synthetic").await, Err(ApiError::Transient));
+    assert_eq!(mock.replies.calls.lock().unwrap().len(), 3);
+    assert_eq!(http.identity("synthetic").await?, "PRIVATE_ID_MARKER");
+    Ok(())
+}
+
+#[tokio::test]
 async fn repeated_401_requires_reauthorization_without_further_requests() -> Result<()> {
     let temporary = Temporary::new();
     let mock = Mock::start(vec![

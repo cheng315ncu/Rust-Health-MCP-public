@@ -26,7 +26,7 @@ Open [GitHub Releases](https://github.com/cheng315ncu/Rust-Health-MCP-public/rel
 In the download directory, set `archive` to the exact filename you downloaded. Verify the checksum **before** extracting. The commands below install only if verification succeeds:
 
 ```sh
-archive=health-mcp-v0.4.0-linux-x86_64.tar.gz
+archive=health-mcp-v0.4.1-linux-x86_64.tar.gz
 shasum -a 256 -c "$archive.sha256" &&
   tar -xzf "$archive" health-mcp &&
   mkdir -p "$HOME/.local/bin" &&
@@ -111,6 +111,14 @@ Data reaches this server via **Mi Fitness → Health Connect → Google Health �
 - **Coverage:** Only types Mi Fitness writes to Health Connect and Google Health exposes. Run `google probe` to check availability for your account. Mi-specific metrics (stress, GPS routes, per-second workout detail) are omitted, never estimated.
 - **Freshness:** Watch → Mi Fitness and phone Health Connect → Google Health syncs must both complete before today's data appears.
 - **Testing OAuth expiry:** While the Google OAuth app is in Testing mode, refresh tokens expire after ~7 days. Run `google auth --reconsent` when `status` reports `needs_authorization`.
+
+## Verification and delivery
+
+See the [verification matrix](docs/data-availability.md) for offline checks, opt-in local Google Health verification and manual phone comparisons. Do not configure personal Google credentials in GitHub. See [plan.md](plan.md) for remaining work.
+
+- **CI** runs on pull requests, pushes to `main`, weekly and on manual dispatch. Linux and Intel macOS run formatting, Clippy, locked tests, a build and offline MCP checks. Linux also checks RustSec advisories.
+- **Release rehearsal:** dispatch `release` from GitHub Actions to run CI and build the three archives without publishing. Download the workflow artifacts to inspect them.
+- **Publishing:** merge the reviewed version bump (including `server/Cargo.lock`) through a PR, wait for `main` CI, then push the matching `vMAJOR.MINOR.PATCH` tag on that commit. The release workflow reruns CI, checks the package version, tests the Linux ARM64 target, verifies the universal macOS slices and smoke-tests each extracted archive, including native runs on Intel and Apple Silicon. Only the final tag-push job can write a GitHub Release, after all three archives and SHA-256 sidecars pass verification.
 
 ## References
 

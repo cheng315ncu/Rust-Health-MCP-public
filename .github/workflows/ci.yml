@@ -1,6 +1,10 @@
 name: ci
 
 on:
+  workflow_call:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * 1'
   pull_request:
   push:
     branches: [main]
@@ -21,6 +25,7 @@ jobs:
           - name: check-macos
             runner: macos-26-intel
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
     defaults:
       run:
         working-directory: server
@@ -28,6 +33,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Lint GitHub workflows
+        if: runner.os == 'Linux'
+        working-directory: .
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
       - name: Toolchain
         run: rustup toolchain install --no-self-update
       - name: Check RustSec advisories
@@ -44,3 +53,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --all-features --locked
+      - name: Build and smoke-test without credentials
+        run: |
+          cargo build --locked
+          ../scripts/ci-smoke.sh target/debug/health-mcp

@@ -56,6 +56,7 @@ async fn run(cli: Cli) -> Result<()> {
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
                 .await
                 .with_context(|| format!("cannot bind 127.0.0.1:{port}"))?;
+            let port = listener.local_addr()?.port();
             tracing::info!(port, "serving MCP on http://127.0.0.1:{port}/mcp");
             mcp::serve(listener, shutdown_signal()).await
         }
