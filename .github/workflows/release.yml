@@ -97,7 +97,7 @@ jobs:
         working-directory: dist
         run: |
           test "$(uname -m)" = arm64
-          shasum -a 256 -c *.sha256
+          shasum -a 256 -c ./*.sha256
           tar xzf ./*.tar.gz health-mcp
           ../scripts/ci-smoke.sh ./health-mcp
 
