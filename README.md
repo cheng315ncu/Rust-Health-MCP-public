@@ -5,6 +5,7 @@ Device-agnostic health data source for multiple wearables, served over MCP via t
 ```text
 server/            Rust crate: health-mcp CLI and MCP server
   src/main.rs        CLI commands and loopback server startup
+  src/upgrade.rs     Verified release upgrades
   src/mcp.rs         MCP tool definitions and input validation
   src/summary.rs     Pure daily health summary alignment and statistics
   src/google_auth.rs OAuth, credential store, tool data assembly
@@ -27,7 +28,7 @@ Open [GitHub Releases](https://github.com/cheng315ncu/Rust-Health-MCP-public/rel
 In the download directory, set `archive` to the exact filename you downloaded. Verify the checksum **before** extracting. The commands below install only if verification succeeds:
 
 ```sh
-archive=health-mcp-v0.4.1-linux-x86_64.tar.gz
+archive=health-mcp-v0.5.1-linux-x86_64.tar.gz
 shasum -a 256 -c "$archive.sha256" &&
   tar -xzf "$archive" health-mcp &&
   mkdir -p "$HOME/.local/bin" &&
@@ -45,6 +46,12 @@ cd server
 cargo test --workspace --all-features --locked
 cargo install --path . --locked
 ```
+
+### Upgrade
+
+Starting with v0.5.1, run `health-mcp --upgrade` to install the latest stable GitHub release. For v0.5.0 and earlier, install a newer release manually once to get the flag.
+
+The command needs `tar` and write access to the executable’s directory. It checks the archive’s SHA-256 and runs the downloaded binary with `--version` before replacing the current executable. It skips equal or older versions. Restart any running server to use the new version. Google credentials stay in place.
 
 ### Authorize Google Health and start the server
 
