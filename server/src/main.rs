@@ -2,6 +2,7 @@ mod google_auth;
 mod google_health;
 mod mcp;
 mod summary;
+mod upgrade;
 
 use std::{env, process::ExitCode};
 
@@ -14,11 +15,17 @@ const DEFAULT_PORT: u16 = 8213;
 #[command(
     name = "health-mcp",
     version,
+    args_conflicts_with_subcommands = true,
+    arg_required_else_help = true,
     about = "Device-agnostic wearable data over MCP (Google Health today)"
 )]
 struct Cli {
+    /// Install the latest stable GitHub release over this executable.
+    #[arg(long)]
+    upgrade: bool,
+
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -49,7 +56,10 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    match cli.command {
+    if cli.upgrade {
+        return upgrade::run().await;
+    }
+    match cli.command.context("expected a command or --upgrade")? {
         Command::Google { command } => google_auth::run(command).await,
         Command::Serve => {
             let port = configured_port()?;

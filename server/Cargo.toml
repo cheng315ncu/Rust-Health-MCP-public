@@ -1,6 +1,6 @@
 [package]
 name = "health-mcp"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -9,6 +9,8 @@ name = "health-mcp"
 path = "src/main.rs"
 
 [dependencies]
+semver = "1"
+sha2 = "0.10"
 rmcp = { version = "3.15", features = [
     "server",
     "transport-streamable-http-server",
