@@ -11,11 +11,11 @@ struct ListResponse {
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all(deserialize = "camelCase"))]
-struct Interval {
-    start_time: String,
-    end_time: String,
+pub(crate) struct Interval {
+    pub(crate) start_time: String,
+    pub(crate) end_time: String,
     start_utc_offset: Option<String>,
-    end_utc_offset: Option<String>,
+    pub(crate) end_utc_offset: Option<String>,
 }
 
 impl Interval {
@@ -48,13 +48,13 @@ fn optional_count<'de, D: serde::Deserializer<'de>>(
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all(deserialize = "camelCase"))]
 pub(crate) struct Sleep {
-    interval: Interval,
+    pub(crate) interval: Interval,
     #[serde(rename = "type")]
     sleep_type: Option<String>,
     #[serde(default)]
     stages: Vec<SleepStage>,
-    summary: Option<SleepSummary>,
-    metadata: Option<SleepMetadata>,
+    pub(crate) summary: Option<SleepSummary>,
+    pub(crate) metadata: Option<SleepMetadata>,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
@@ -68,21 +68,21 @@ struct SleepStage {
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all(deserialize = "camelCase"))]
-struct SleepMetadata {
+pub(crate) struct SleepMetadata {
     processed: Option<bool>,
-    main_sleep: Option<bool>,
+    pub(crate) main_sleep: Option<bool>,
     nap: Option<bool>,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all(deserialize = "camelCase"))]
-struct SleepSummary {
+pub(crate) struct SleepSummary {
     #[serde(default, deserialize_with = "optional_count")]
-    minutes_in_sleep_period: Option<i64>,
+    pub(crate) minutes_in_sleep_period: Option<i64>,
     #[serde(default, deserialize_with = "optional_count")]
-    minutes_asleep: Option<i64>,
+    pub(crate) minutes_asleep: Option<i64>,
     #[serde(default, deserialize_with = "optional_count")]
-    minutes_awake: Option<i64>,
+    pub(crate) minutes_awake: Option<i64>,
     #[serde(default, deserialize_with = "optional_count")]
     minutes_to_fall_asleep: Option<i64>,
     #[serde(default, deserialize_with = "optional_count")]
@@ -233,8 +233,8 @@ pub(crate) enum BodyMeasurement {
 #[derive(Serialize, JsonSchema)]
 pub(crate) struct RecordPage<T> {
     source: &'static str,
-    records: Vec<T>,
-    has_more: bool,
+    pub(crate) records: Vec<T>,
+    pub(crate) has_more: bool,
     pub(crate) next_page_token: Option<String>,
 }
 
@@ -384,6 +384,14 @@ fn parse_records_inner<T: Record>(bytes: &[u8], kind: RecordKind) -> Result<Reco
         has_more: next_page_token.is_some(),
         next_page_token,
     })
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct Activity {
+    pub(crate) date: NaiveDate,
+    pub(crate) distance_meters: Option<f64>,
+    pub(crate) active_calories_kcal: Option<f64>,
+    pub(crate) total_calories_kcal: Option<f64>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]

@@ -1111,3 +1111,397 @@ async fn daily_heart_rate_92_days_body_and_reconcile_endpoints() -> Result<()> {
     assert!(last_uri.contains("dataSourceFamily=users%2Fme%2FdataSourceFamilies%2Fall-sources"));
     Ok(())
 }
+
+#[tokio::test]
+async fn health_summary_partial_grants_only_query_allowed_requested_metrics() -> Result<()> {
+    let temporary = Temporary::new();
+    // Only ACTIVITY_SCOPE granted; METRICS_SCOPE and SLEEP_SCOPE missing.
+    let creds = credentials(false);
+    let mock = Mock::start_with(|uri, _, _| {
+        if uri.contains("/steps/") {
+            (
+                StatusCode::OK,
+                json!({"rollupDataPoints":[
+                    {"civilStartTime":{"date":{"year":2026,"month":12,"day":16}},
+                     "civilEndTime":{"date":{"year":2026,"month":12,"day":17}},
+                     "steps":{"countSum":"4200"}},
+                    {"civilStartTime":{"date":{"year":2026,"month":12,"day":17}},
+                     "civilEndTime":{"date":{"year":2026,"month":12,"day":18}},
+                     "steps":{"countSum":"0"}}
+                ]}),
+            )
+        } else {
+            (StatusCode::OK, json!({"rollupDataPoints":[]}))
+        }
+    })
+    .await;
+    let client = test_client(&temporary, &creds, &mock.base)?;
+    let start = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+    let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+    let (summary, requests) = client
+        .health_summary(start, today, &crate::summary::SummaryMetric::ALL)
+        .await?;
+    let value = json!(summary);
+    // 1 steps + 3 activity windows = 4 upstream requests; zero for heart_rate/sleep.
+    assert_eq!(requests, 4);
+    {
+        let calls = mock.replies.calls.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert!(!calls
+            .iter()
+            .any(|(u, _, _)| u.contains("/heart-rate/") || u.contains("/sleep/")));
+    }
+
+    assert_eq!(value["metrics"]["steps"]["status"], "ok");
+    assert_eq!(value["metrics"]["steps"]["observed_days"], 2);
+    assert_eq!(value["metrics"]["activity"]["status"], "ok");
+    assert_eq!(value["metrics"]["activity"]["observed_days"], 0);
+    assert_eq!(value["metrics"]["activity"]["missing_days"], 2);
+    assert_eq!(
+        value["metrics"]["heart_rate"]["status"],
+        "permission_denied"
+    );
+    assert!(value["metrics"]["heart_rate"]["observed_days"].is_null());
+    assert!(value["metrics"]["heart_rate"]["missing_days"].is_null());
+    assert_eq!(value["metrics"]["sleep"]["status"], "permission_denied");
+    assert!(value["metrics"]["sleep"]["observed_days"].is_null());
+    assert_eq!(value["days"][0]["complete"], true);
+    assert_eq!(value["days"][0]["steps"], 4200);
+    assert_eq!(value["days"][1]["complete"], false);
+    assert_eq!(value["days"][1]["steps"], 0);
+
+    // Requesting only steps queries only steps (1 request).
+    let before = mock.replies.calls.lock().unwrap().len();
+    let (steps_only, step_reqs) = client
+        .health_summary(start, today, &[crate::summary::SummaryMetric::Steps])
+        .await?;
+    assert_eq!(step_reqs, 1);
+    assert_eq!(mock.replies.calls.lock().unwrap().len() - before, 1);
+    let steps_json = json!(steps_only);
+    assert!(steps_json["metrics"].get("activity").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn health_summary_never_reports_failed_or_truncated_pages_as_complete() -> Result<()> {
+    let temporary = Temporary::new();
+    let mut creds = credentials(false);
+    creds.token.as_mut().unwrap().scopes = SCOPES.iter().map(|s| (*s).to_owned()).collect();
+
+    // Case 1: sleep page 1 succeeds, page 2 fails (400); total-calories fails; steps returns truncated rollup nextPageToken.
+    let mock = Mock::start_with(|uri, _, _| {
+        if uri.contains("/steps/") {
+            (
+                StatusCode::OK,
+                json!({"rollupDataPoints":[],"nextPageToken":"truncated-rollup"}),
+            )
+        } else if uri.contains("/total-calories/") {
+            (StatusCode::BAD_REQUEST, json!({"error":{"message":"SECRET"}}))
+        } else if uri.contains("/sleep/dataPoints:reconcile") {
+            if uri.contains("pageToken=p2") {
+                (StatusCode::BAD_REQUEST, json!({"error":{"message":"SECRET"}}))
+            } else {
+                (
+                    StatusCode::OK,
+                    json!({"dataPoints":[
+                        {"sleep":{"interval":{"startTime":"2026-10-09T15:00:00Z","endTime":"2026-10-09T23:00:00Z","endUtcOffset":"28800s"},
+                         "summary":{"minutesAsleep":"420"}}}
+                    ],"nextPageToken":"p2"}),
+                )
+            }
+        } else {
+            (StatusCode::OK, json!({"rollupDataPoints":[]}))
+        }
+    })
+    .await;
+    let client = test_client(&temporary, &creds, &mock.base)?;
+    let day = NaiveDate::from_ymd_opt(2026, 10, 10).unwrap();
+    let (summary, _) = client
+        .health_summary(day, day, &crate::summary::SummaryMetric::ALL)
+        .await?;
+    let v = json!(summary);
+    assert_eq!(v["metrics"]["steps"]["status"], "error");
+    assert_eq!(v["metrics"]["activity"]["status"], "error");
+    assert_eq!(v["metrics"]["heart_rate"]["status"], "ok");
+    assert_eq!(v["metrics"]["sleep"]["status"], "error");
+    assert!(v["days"][0]["steps"].is_null());
+    assert!(v["days"][0]["activity"].is_null());
+    assert!(v["days"][0]["sleep"].is_null());
+    assert!(!v.to_string().contains("SECRET"));
+
+    // Case 2: sleep repeats page token or exceeds page cap -> error, never complete.
+    let page_seq = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seq_clone = page_seq.clone();
+    let cap_mock = Mock::start_with(move |uri, _, _| {
+        if uri.contains("/sleep/dataPoints:reconcile") {
+            let n = seq_clone.fetch_add(1, Ordering::Relaxed) + 1;
+            (
+                StatusCode::OK,
+                json!({"dataPoints":[],"nextPageToken":format!("tok-{n}")}),
+            )
+        } else {
+            (StatusCode::OK, json!({"rollupDataPoints":[]}))
+        }
+    })
+    .await;
+    let cap_client = test_client(&temporary, &creds, &cap_mock.base)?;
+    let (capped, _) = cap_client
+        .health_summary(day, day, &[crate::summary::SummaryMetric::Sleep])
+        .await?;
+    assert_eq!(json!(capped)["metrics"]["sleep"]["status"], "error");
+    assert_eq!(page_seq.load(Ordering::Relaxed), 20);
+    Ok(())
+}
+
+#[tokio::test]
+async fn summary_timeout_preserves_successful_metrics() {
+    use crate::summary::{MetricOutcome, SummaryMetric};
+    let metrics = [SummaryMetric::Steps, SummaryMetric::Sleep];
+    let scopes = metrics.map(|metric| metric.scope().to_owned());
+    let (steps, sleep) = tokio::join!(
+        client::run_summary_metric(
+            &metrics,
+            SummaryMetric::Steps,
+            &scopes,
+            Duration::ZERO,
+            || async { Ok(42) }
+        ),
+        client::run_summary_metric(
+            &metrics,
+            SummaryMetric::Sleep,
+            &scopes,
+            Duration::ZERO,
+            std::future::pending::<Result<()>>
+        ),
+    );
+    assert!(matches!(steps, Some(MetricOutcome::Ok(42))));
+    assert!(matches!(sleep, Some(MetricOutcome::Error(message)) if message.contains("timed out")));
+}
+
+#[tokio::test]
+async fn health_summary_bounds_concurrency_and_matches_individual_tools_on_seven_day_window(
+) -> Result<()> {
+    use std::sync::atomic::AtomicUsize;
+
+    let temporary = Temporary::new();
+    let mut creds = credentials(false);
+    creds.token.as_mut().unwrap().scopes = SCOPES.iter().map(|s| (*s).to_owned()).collect();
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let arrivals = Arc::new(AtomicUsize::new(0));
+    let first_batch = Arc::new(tokio::sync::Barrier::new(4));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let app = Router::new().fallback(any({
+        let in_flight = in_flight.clone();
+        let peak = peak.clone();
+        let arrivals = arrivals.clone();
+        move |request: Request| {
+            let in_flight = in_flight.clone();
+            let peak = peak.clone();
+            let arrivals = arrivals.clone();
+            let first_batch = first_batch.clone();
+            async move {
+                let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(current, Ordering::SeqCst);
+                // Hold only the first four requests of each summary. Later pages
+                // and the individual tool calls must be able to run serially.
+                if arrivals.fetch_add(1, Ordering::SeqCst) < 4 {
+                    first_batch.wait().await;
+                }
+                tokio::task::yield_now().await;
+                let (parts, body) = request.into_parts();
+                let body_bytes = to_bytes(body, 1024 * 1024).await.unwrap();
+                let uri = parts.uri.to_string();
+                let req_json: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+                let window_contains = |y: i32, m: u32, d: u32| -> bool {
+                    let parse_civil = |k: &str| {
+                        let date = &req_json["range"][k]["date"];
+                        NaiveDate::from_ymd_opt(
+                            date["year"].as_i64().unwrap_or(0) as i32,
+                            date["month"].as_u64().unwrap_or(0) as u32,
+                            date["day"].as_u64().unwrap_or(0) as u32,
+                        )
+                    };
+                    let target = NaiveDate::from_ymd_opt(y, m, d).unwrap();
+                    parse_civil("start").zip(parse_civil("end")).is_some_and(
+                        |(ws, we)| target >= ws && target < we,
+                    )
+                };
+                let resp = if uri.contains("/steps/") {
+                    let mut pts = Vec::new();
+                    for (day, count) in [(11, "7500"), (13, "0"), (17, "1200")] {
+                        if window_contains(2026, 12, day) {
+                            pts.push(json!({"civilStartTime":{"date":{"year":2026,"month":12,"day":day}},
+                                "civilEndTime":{"date":{"year":2026,"month":12,"day":day + 1}},
+                                "steps":{"countSum":count}}));
+                        }
+                    }
+                    json!({"rollupDataPoints": pts})
+                } else if uri.contains("/distance/") {
+                    let pts = if window_contains(2026, 12, 11) {
+                        vec![json!({"civilStartTime":{"date":{"year":2026,"month":12,"day":11}},
+                            "civilEndTime":{"date":{"year":2026,"month":12,"day":12}},
+                            "distance":{"millimetersSum":"5500000"}})]
+                    } else {
+                        vec![]
+                    };
+                    json!({"rollupDataPoints": pts})
+                } else if uri.contains("/active-energy-burned/") {
+                    let pts = if window_contains(2026, 12, 11) {
+                        vec![json!({"civilStartTime":{"date":{"year":2026,"month":12,"day":11}},
+                            "civilEndTime":{"date":{"year":2026,"month":12,"day":12}},
+                            "activeEnergyBurned":{"kcalSum":320.5}})]
+                    } else {
+                        vec![]
+                    };
+                    json!({"rollupDataPoints": pts})
+                } else if uri.contains("/total-calories/") {
+                    let pts = if window_contains(2026, 12, 11) {
+                        vec![json!({"civilStartTime":{"date":{"year":2026,"month":12,"day":11}},
+                            "civilEndTime":{"date":{"year":2026,"month":12,"day":12}},
+                            "totalCalories":{"kcalSum":1980.0}})]
+                    } else {
+                        vec![]
+                    };
+                    json!({"rollupDataPoints": pts})
+                } else if uri.contains("/heart-rate/dataPoints:dailyRollUp") {
+                    let mut pts = Vec::new();
+                    if window_contains(2026, 12, 11) {
+                        pts.push(json!({"civilStartTime":{"date":{"year":2026,"month":12,"day":11}},
+                            "civilEndTime":{"date":{"year":2026,"month":12,"day":12}},
+                            "heartRate":{"beatsPerMinuteAvg":66.5,"beatsPerMinuteMin":51.0,"beatsPerMinuteMax":122.0}}));
+                    }
+                    if window_contains(2026, 12, 17) {
+                        pts.push(json!({"civilStartTime":{"date":{"year":2026,"month":12,"day":17}},
+                            "civilEndTime":{"date":{"year":2026,"month":12,"day":18}},
+                            "heartRate":{"beatsPerMinuteAvg":70.0,"beatsPerMinuteMin":55.0,"beatsPerMinuteMax":105.0}}));
+                    }
+                    json!({"rollupDataPoints": pts})
+                } else if uri.contains("/sleep/dataPoints:reconcile") {
+                    if uri.contains("pageToken=sleep-p2") {
+                        json!({"dataPoints":[
+                            {"sleep":{"interval":{"startTime":"2026-12-16T15:30:00Z","endTime":"2026-12-16T23:00:00Z","endUtcOffset":"28800s"},
+                             "summary":{"minutesAsleep":"420","minutesInSleepPeriod":"450","minutesAwake":"30"},
+                             "metadata":{"mainSleep":true}}}
+                        ]})
+                    } else {
+                        json!({"dataPoints":[
+                            {"sleep":{"interval":{"startTime":"2026-12-10T15:00:00Z","endTime":"2026-12-10T23:00:00Z","endUtcOffset":"28800s"},
+                             "summary":{"minutesAsleep":"450","minutesInSleepPeriod":"480","minutesAwake":"30"},
+                             "metadata":{"mainSleep":true}}}
+                        ],"nextPageToken":"sleep-p2"})
+                    }
+                } else {
+                    json!({})
+                };
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                (StatusCode::OK, Json(resp))
+            }
+        }
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = test_client(&temporary, &creds, &base)?;
+
+    // 7-day overview ending on today (2026-12-17).
+    let start = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+    let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+    let (summary, summary_reqs) = client
+        .health_summary(start, today, &crate::summary::SummaryMetric::ALL)
+        .await?;
+    let payload_bytes = serde_json::to_vec(&summary)?.len();
+    assert_eq!(peak.load(Ordering::SeqCst), 4);
+    // 1 steps + 3 activity + 1 HR + 2 sleep pages = 7 upstream requests.
+    assert_eq!(summary_reqs, 7);
+    assert!(
+        payload_bytes < 8 * 1024,
+        "unexpectedly large 7d payload: {payload_bytes}B"
+    );
+
+    // Compare against individual tool calls on identical synthetic data.
+    let ind_steps = json!(client.daily_steps(start, today).await?);
+    let ind_activity = json!(client.daily_activity(start, today).await?);
+    let ind_hr = json!(client.daily_heart_rate(start, today).await?);
+    let sum_json = json!(summary);
+    assert_eq!(sum_json["days"].as_array().unwrap().len(), 7);
+    for i in 0..7 {
+        assert_eq!(sum_json["days"][i]["date"], ind_steps["days"][i]["date"]);
+        assert_eq!(
+            sum_json["days"][i]["complete"],
+            ind_steps["days"][i]["complete"]
+        );
+        assert_eq!(sum_json["days"][i]["steps"], ind_steps["days"][i]["steps"]);
+        if ind_activity["days"][i]["distance_meters"].is_null()
+            && ind_activity["days"][i]["active_calories_kcal"].is_null()
+            && ind_activity["days"][i]["total_calories_kcal"].is_null()
+        {
+            assert!(sum_json["days"][i]["activity"].is_null());
+        } else {
+            assert_eq!(
+                sum_json["days"][i]["activity"]["distance_meters"],
+                ind_activity["days"][i]["distance_meters"]
+            );
+            assert_eq!(
+                sum_json["days"][i]["activity"]["active_calories_kcal"],
+                ind_activity["days"][i]["active_calories_kcal"]
+            );
+            assert_eq!(
+                sum_json["days"][i]["activity"]["total_calories_kcal"],
+                ind_activity["days"][i]["total_calories_kcal"]
+            );
+        }
+        if ind_hr["days"][i]["avg_bpm"].is_null() {
+            assert!(sum_json["days"][i]["heart_rate"].is_null());
+        } else {
+            assert_eq!(
+                sum_json["days"][i]["heart_rate"]["avg_bpm"],
+                ind_hr["days"][i]["avg_bpm"]
+            );
+            assert_eq!(
+                sum_json["days"][i]["heart_rate"]["min_bpm"],
+                ind_hr["days"][i]["min_bpm"]
+            );
+            assert_eq!(
+                sum_json["days"][i]["heart_rate"]["max_bpm"],
+                ind_hr["days"][i]["max_bpm"]
+            );
+        }
+    }
+    let filter = RecordKind::Sleep.filter(start, today.succ_opt().unwrap());
+    let first = client
+        .records::<Sleep>(RecordKind::Sleep, &filter, None, true)
+        .await?;
+    let token = first.next_page_token.as_deref().unwrap();
+    let second = client
+        .records::<Sleep>(RecordKind::Sleep, &filter, Some(token), true)
+        .await?;
+    assert!(!second.has_more);
+    for (index, page) in [(0, first), (6, second)] {
+        assert_eq!(page.records.len(), 1);
+        let sleep = &sum_json["days"][index]["sleep"];
+        assert_eq!(sleep["sessions"], 1);
+        let record = json!(page.records[0]);
+        for field in ["minutes_asleep", "minutes_in_sleep_period", "minutes_awake"] {
+            assert_eq!(sleep[field], record["summary"][field]);
+        }
+    }
+    assert_eq!(sum_json["days"][6]["complete"], false);
+    assert_eq!(sum_json["metrics"]["sleep"]["observed_days"], 2);
+    assert_eq!(sum_json["metrics"]["sleep"]["missing_days"], 5);
+
+    // 31-day window also respects global concurrency cap of 4 across 11 requests.
+    peak.store(0, Ordering::SeqCst);
+    arrivals.store(0, Ordering::SeqCst);
+    let start_31 = NaiveDate::from_ymd_opt(2026, 11, 17).unwrap();
+    let (summary_31, reqs_31) = client
+        .health_summary(start_31, today, &crate::summary::SummaryMetric::ALL)
+        .await?;
+    assert_eq!(summary_31.requested_days, 31);
+    // 1 steps + (1 dist + 1 active + 3 total) + 3 HR + 2 sleep pages = 11 requests.
+    assert_eq!(reqs_31, 11);
+    assert_eq!(peak.load(Ordering::SeqCst), 4);
+
+    server.abort();
+    Ok(())
+}

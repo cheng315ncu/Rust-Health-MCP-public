@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-pub(crate) use client::{date_range_end, Activity, Daily, GoogleClient};
+pub(crate) use client::{date_range_end, Daily, GoogleClient};
 use store::CredentialStore;
 
 type Clock = fn() -> DateTime<FixedOffset>;

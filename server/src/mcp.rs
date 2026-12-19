@@ -9,13 +9,15 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    google_auth::{self, Activity, Daily, Status},
+    google_auth::{self, Daily, Status},
     google_health::{
         data::{
-            BodyMeasurement, DayHeartRate, Exercise, HeartRate, Oxygen, Record, RecordPage, Sleep,
+            Activity, BodyMeasurement, DayHeartRate, Exercise, HeartRate, Oxygen, Record,
+            RecordPage, Sleep,
         },
         DailyMetric, DaySteps, RecordKind,
     },
+    summary::{self, HealthSummary, SummaryMetric},
 };
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -24,6 +26,17 @@ struct DailyParams {
     start_date: String,
     /// Inclusive end date in YYYY-MM-DD format; at most today, at most 92 days.
     end_date: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SummaryParams {
+    /// Inclusive local start date in YYYY-MM-DD format.
+    start_date: String,
+    /// Inclusive local end date in YYYY-MM-DD format; at most today, at most 31 days.
+    end_date: String,
+    /// Metrics to include: steps, activity, heart_rate, sleep (defaults to all four when omitted).
+    #[serde(default)]
+    metrics: Option<Vec<SummaryMetric>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -342,6 +355,30 @@ impl HealthMcpServer {
     }
 
     #[tool(
+        name = "health_summary",
+        description = "Normalized daily health overview for an inclusive local date range (at most 31 days, ending no later than today) across an explicit allowlist: steps, activity (distance_meters, active_calories_kcal, total_calories_kcal; active is included in total), heart_rate (actual avg/min/max bpm, not resting HR), and reconciled sleep (aligned by local wake date). Missing observations are null, observed zeros are preserved, today has complete=false, and missing permissions or failed queries are reported per metric rather than as missing observations."
+    )]
+    #[tracing::instrument(skip(self, params), fields(tool = "health_summary"), err)]
+    async fn health_summary(
+        &self,
+        Parameters(params): Parameters<SummaryParams>,
+    ) -> std::result::Result<Json<HealthSummary>, String> {
+        let started = Instant::now();
+        let start = parse_date(&params.start_date)?;
+        let last = parse_date(&params.end_date)?;
+        summary::summary_range_end(start, last, self.client.now().date_naive())
+            .map_err(display_error)?;
+        let metrics = summary::normalize_metrics(params.metrics).map_err(display_error)?;
+        let result = self.client.health_summary(start, last, &metrics).await;
+        let (windows, response) = match result {
+            Ok((summary, requests)) => (requests, Ok(Json(summary))),
+            Err(err) => (0, Err(display_error(err))),
+        };
+        log_tool("health_summary", windows, started, response.is_ok());
+        response
+    }
+
+    #[tool(
         name = "status",
         description = "Cached Google Health connection state; no health values and no network access."
     )]
@@ -525,11 +562,14 @@ mod tests {
                 let schema = tool.output_schema.as_ref().expect("tool output schema");
                 assert_eq!(schema["type"], "object", "{}", tool.name);
                 let key = match tool.name.as_ref() {
-                    "daily" | "daily_activity" | "daily_heart_rate" => "days",
+                    "daily" | "daily_activity" | "daily_heart_rate" | "health_summary" => "days",
                     "status" => "configured",
                     _ => "records",
                 };
                 assert!(schema["properties"].get(key).is_some(), "{}", tool.name);
+                if tool.name.as_ref() == "health_summary" {
+                    assert!(schema["properties"].get("metrics").is_some());
+                }
                 tool.name.to_string()
             })
             .collect();
@@ -543,6 +583,7 @@ mod tests {
                 "daily_heart_rate",
                 "daily_spo2",
                 "exercise",
+                "health_summary",
                 "heart_rate",
                 "sleep",
                 "status"
@@ -605,6 +646,30 @@ mod tests {
             (
                 "heart_rate",
                 json!({"start_time":"2026-01-01T00:00:00Z","end_time":"2026-02-01T00:00:00Z"}),
+            ),
+            (
+                "health_summary",
+                json!({"start_date":"2026/10/01","end_date":"2026-10-02"}),
+            ),
+            (
+                "health_summary",
+                json!({"start_date":"2026-10-02","end_date":"2026-10-01"}),
+            ),
+            (
+                "health_summary",
+                json!({"start_date":"2026-09-01","end_date":"2026-10-02"}),
+            ),
+            (
+                "health_summary",
+                json!({"start_date":"2026-10-01","end_date":"2999-01-01"}),
+            ),
+            (
+                "health_summary",
+                json!({"start_date":"2026-10-01","end_date":"2026-10-02","metrics":[]}),
+            ),
+            (
+                "health_summary",
+                json!({"start_date":"2026-10-01","end_date":"2026-10-02","metrics":["spo2"]}),
             ),
         ] {
             let result = client
@@ -799,6 +864,49 @@ mod tests {
             .unwrap()
             .iter()
             .any(|u| u.contains("/sleep/dataPoints:reconcile")));
+
+        // End-to-end health_summary agrees with the individual tools above and returns identical text/structured JSON.
+        let summary = text_json(
+            &client
+                .call_tool(
+                    CallToolRequestParams::new("health_summary").with_arguments(call_args(json!({
+                        "start_date": "2026-10-10", "end_date": "2026-10-10"
+                    }))),
+                )
+                .await?,
+        );
+        assert_eq!(summary["requested_days"], 1);
+        assert_eq!(
+            summary["requested_metrics"],
+            json!(["steps", "activity", "heart_rate", "sleep"])
+        );
+        assert_eq!(summary["days"][0]["complete"], true);
+        assert_eq!(summary["days"][0]["steps"], steps["days"][0]["steps"]);
+        assert_eq!(
+            summary["days"][0]["heart_rate"]["avg_bpm"],
+            hr["days"][0]["avg_bpm"]
+        );
+        assert_eq!(
+            summary["days"][0]["sleep"]["minutes_asleep"],
+            sleep["records"][0]["summary"]["minutes_asleep"]
+        );
+        assert!(summary["days"][0]["activity"].is_null());
+        assert_eq!(summary["metrics"]["activity"]["observed_days"], 0);
+        assert_eq!(summary["metrics"]["activity"]["missing_days"], 1);
+
+        // Subset metric request omits unrequested metric reports.
+        let steps_only = text_json(
+            &client
+                .call_tool(
+                    CallToolRequestParams::new("health_summary").with_arguments(call_args(json!({
+                        "start_date": "2026-10-10", "end_date": "2026-10-10", "metrics": ["steps"]
+                    }))),
+                )
+                .await?,
+        );
+        assert_eq!(steps_only["requested_metrics"], json!(["steps"]));
+        assert!(steps_only["metrics"].get("steps").is_some());
+        assert!(steps_only["metrics"].get("sleep").is_none());
 
         client.cancel().await?;
         let _ = shutdown_tx.send(());
