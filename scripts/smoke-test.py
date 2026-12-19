@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from jsonschema import Draft202012Validator
 
 DAILY = ('daily', 'daily_activity', 'daily_heart_rate')
+SUMMARY = ('health_summary',)
 RECORDS = ('sleep', 'exercise', 'daily_spo2', 'body', 'heart_rate')
 ERRORS = ('UNAUTHORIZED', 'INVALID_GRANT', 'PERMISSION_DENIED', 'INVALID_REQUEST',
           'TEMPORARY_FAILURE', 'ACCOUNT_NOT_LINKED', 'INVALID_RESPONSE')
@@ -40,7 +41,7 @@ class MCP:
         self.headers['MCP-Protocol-Version'] = info['protocolVersion']
         self.rpc('notifications/initialized', {})
         tools = self.rpc('tools/list', {})['tools']
-        expected = {'status', *DAILY, *RECORDS}
+        expected = {'status', *DAILY, *SUMMARY, *RECORDS}
         check(len(tools) == len(expected) and {t['name'] for t in tools} == expected,
               'tool inventory')
         self.validators = {}
@@ -96,6 +97,9 @@ def cases(now):
         dates = {'start_date': str(today - timedelta(days=n - 1)), 'end_date': str(today)}
         for name in DAILY:
             yield name, f'{n}d', dates
+        if n <= 31:
+            for name in SUMMARY:
+                yield name, f'{n}d', dates
         for name in RECORDS:
             if name == 'heart_rate' and n > 7:
                 continue
@@ -123,6 +127,31 @@ def probe(client, name, args):
         check(str(date - timedelta(days=1)) == args['end_date'], 'coverage')
         return any(value is not None for day in data['days'] for key, value in day.items()
                    if key not in ('date', 'complete', 'presence'))
+    if name in SUMMARY:
+        date = datetime.fromisoformat(args['start_date']).date()
+        check(len(data['days']) == data['requested_days'], 'requested day count')
+        for day in data['days']:
+            check(day['date'] == str(date), 'date alignment')
+            check(day['complete'] == (str(date) != args['end_date']), 'completion flag')
+            date += timedelta(days=1)
+        check(str(date - timedelta(days=1)) == args['end_date'], 'coverage')
+        for metric in data['requested_metrics']:
+            report = data['metrics'].get(metric)
+            check(report is not None, 'missing metric report')
+            check(report['requested_days'] == data['requested_days'], 'metric day count')
+            if report['status'] == 'ok':
+                check(report['observed_days'] + report['missing_days'] == report['requested_days'],
+                      'metric coverage')
+                check(report['error'] is None, 'unexpected metric error')
+            else:
+                check(report['observed_days'] is None and report['missing_days'] is None,
+                      'failed metric counts')
+                check(bool(report['error']), 'missing metric error')
+                if report['status'] == 'error':
+                    raise SmokeFailure(next((e for e in ERRORS if e in report['error']),
+                                            'metric error'))
+        return any(report['status'] == 'ok' and report['observed_days'] > 0
+                   for report in data['metrics'].values())
     present = bool(data['records'])
     # Sample at most two pages, even for dense heart-rate streams.
     if data['has_more']:
@@ -150,7 +179,7 @@ def run(binary, live, tmp):
             threading.Thread(target=server.stderr.read, daemon=True).start()
             client = MCP(int(match[1]))
             check(client.call('status', {}) == cached, 'CLI status mismatch')
-            print('PASS handshake, nine tool schemas, status (CLI/structured/text)')
+            print('PASS handshake, ten tool schemas, status (CLI/structured/text)')
             if not live:
                 check(cached['connection_state'] == 'not_configured', 'unexpected account')
                 return True

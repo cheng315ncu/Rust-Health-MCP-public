@@ -13,13 +13,15 @@ Exit: no unexplained contract failures, known coverage limitations documented wi
 
 ## Phase 2 — daily health summary (v0.5.0, P0)
 
-1. Define `health_summary(start_date, end_date, metrics)` with inclusive local dates, at most 31 days, no future dates, an explicit metric allowlist and typed output. Agree on the schema and synthetic examples before implementation.
-2. Start with steps, activity and daily heart rate. Use actual average/minimum/maximum bpm; do not label an average as resting heart rate. Include sleep and SpO₂ only once reconciliation, pagination and local date semantics are verified.
-3. Reuse `GoogleClient`, the shared HTTP pool and existing scopes. Bound total concurrent work across metrics. Query only requested metrics. Do not add a persistent cache. Keep date alignment and statistics separate from I/O.
-4. Represent missing values as null and preserve observed zeros. Track per-metric observed, missing and requested days. Mark today incomplete independently of whether observations exist. Report missing permission and failed queries separately from missing observations. Never report a truncated page as complete.
-5. Test partial grants, all-empty intervals, duplicate sessions, failed pages, leap dates, midnight and daylight-saving boundaries. Verify identical text and structured results, discovery of ten tools, and unchanged contracts for the original nine. Update the smoke inventory and README in the same PR.
+- [x] Define `health_summary(start_date, end_date, metrics)` with inclusive local dates, at most 31 days, no future dates, an explicit metric allowlist and typed output. Agree on the schema and synthetic examples before implementation.
+- [x] Start with steps, activity and daily heart rate. Use actual average/minimum/maximum bpm; do not label an average as resting heart rate. Include sleep and SpO₂ only once reconciliation, pagination and local date semantics are verified. (Included reconciled `sleep` aligned via `endTime + endUtcOffset`; deferred `spo2` because Google Health sets `daily-oxygen-saturation.date` from UTC wake date.)
+- [x] Reuse `GoogleClient`, the shared HTTP pool and existing scopes. Bound total concurrent work across metrics. Query only requested metrics. Do not add a persistent cache. Keep date alignment and statistics separate from I/O.
+- [x] Represent missing values as null and preserve observed zeros. Track per-metric observed, missing and requested days. Mark today incomplete independently of whether observations exist. Report missing permission and failed queries separately from missing observations. Never report a truncated page as complete.
+- [x] Test partial grants, all-empty intervals, duplicate sessions, failed pages, leap dates, midnight and daylight-saving boundaries. Verify identical text and structured results, discovery of ten tools, and unchanged contracts for the original nine. Update the smoke inventory and README in the same PR.
 
-Exit: one call answers a seven-day overview with explicit coverage. Compare results against individual tool calls on identical synthetic data; measure upstream requests, latency and response size.
+- [x] Verify the seven-day overview against all four individual tools, including both reconciled sleep pages. Confirm that one timed-out metric leaves successful results intact and that incomplete sleep sessions preserve unknown values.
+
+Phase 2 verification used synthetic data. One seven-day call issued seven upstream requests, peaked at four concurrent requests and returned 2,037 bytes of compact summary JSON. Median client latency was 5.274 ms across 11 local debug runs against the loopback fixture, excluding serialization and MCP transport. Live latency depends on Google Health. The v0.5.0 release build advertised ten tools and matched all nine v0.4.1 input and output schemas.
 
 ## Phase 3 — trends and comparisons (v0.6.0, P1)
 

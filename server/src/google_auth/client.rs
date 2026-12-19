@@ -1,9 +1,19 @@
 use super::*;
-use crate::google_health::data::{DayHeartRate, Record, RecordPage};
+use crate::{
+    google_health::data::{Activity, DayHeartRate, Record, RecordPage, Sleep},
+    summary::{self, HealthSummary, MetricOutcome, SummaryInputs, SummaryMetric},
+};
+use std::{
+    collections::HashSet,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 /// Most days one `daily` call may read; chunked by each metric's rollup limit.
 const MAX_DAILY_DAYS: i64 = 92;
 const MAX_CONCURRENT_REQUESTS: usize = 4;
+// shortcut: caps reconciled sleep pagination at 20 pages (500 sessions per 31-day summary);
+// raise if legitimate multi-session schedules exceed 500 sessions/month.
+const MAX_SUMMARY_SLEEP_PAGES: usize = 20;
 
 #[derive(Serialize, JsonSchema)]
 pub(crate) struct Daily<T> {
@@ -27,14 +37,6 @@ struct Day<T> {
     #[serde(flatten)]
     values: T,
     complete: bool,
-}
-
-#[derive(Serialize, JsonSchema)]
-pub(crate) struct Activity {
-    date: NaiveDate,
-    distance_meters: Option<f64>,
-    active_calories_kcal: Option<f64>,
-    total_calories_kcal: Option<f64>,
 }
 
 /// Shared HTTP pool + narrow credential lock for MCP tool calls.
@@ -110,6 +112,20 @@ impl GoogleClient {
         session.ensure_token().await?;
         session.require_scope(scope)?;
         Ok(session.access_token()?.to_owned())
+    }
+
+    async fn token_and_scopes(&self) -> Result<(Arc<str>, Vec<String>)> {
+        let _guard = self.lock.lock().await;
+        let mut session = self.open_session()?;
+        session.ensure_token().await?;
+        let token = session.access_token()?.to_owned();
+        let scopes = session
+            .credentials
+            .token
+            .as_ref()
+            .map(|t| t.scopes.clone())
+            .unwrap_or_default();
+        Ok((token.into(), scopes))
     }
 
     async fn refresh_if_stale(&self, failed_token: &str, scope: &str) -> Result<String> {
@@ -235,21 +251,71 @@ impl GoogleClient {
         token: Arc<str>,
     ) -> Result<Daily<Activity>> {
         let today = self.now().date_naive();
-        let mut days: Vec<_> = (0..(end - start).num_days())
-            .map(|offset| {
-                let date = start + chrono::Duration::days(offset);
-                Day {
-                    values: Activity {
-                        date,
-                        distance_meters: None,
-                        active_calories_kcal: None,
-                        total_calories_kcal: None,
-                    },
-                    complete: date < today,
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS));
+        let rows = self
+            .fetch_activity_rows(start, end, token, semaphore, None)
+            .await?;
+        Ok(Daily::new(
+            rows.into_iter()
+                .map(|values| Day {
+                    complete: values.date < today,
+                    values,
+                })
+                .collect(),
+        ))
+    }
+
+    async fn fetch_steps_rows(
+        &self,
+        start: NaiveDate,
+        end: NaiveDate,
+        token: Arc<str>,
+        semaphore: Arc<tokio::sync::Semaphore>,
+        requests: Option<Arc<AtomicUsize>>,
+    ) -> Result<Vec<DaySteps>> {
+        let mut rows = Vec::with_capacity((end - start).num_days() as usize);
+        let mut cursor = start;
+        while cursor < end {
+            let window_end =
+                (cursor + chrono::Duration::days(DailyMetric::Steps.max_window_days())).min(end);
+            let bytes = {
+                let _permit = semaphore.acquire().await.context("semaphore closed")?;
+                if let Some(counter) = &requests {
+                    counter.fetch_add(1, Ordering::Relaxed);
                 }
+                let query = HealthQuery::Daily(
+                    DailyMetric::Steps,
+                    cursor,
+                    window_end,
+                    SourceFamily::AllSources,
+                );
+                self.read_with(&token, &query).await?
+            };
+            rows.extend(
+                google_health::parse_steps(&bytes, cursor, window_end)
+                    .map_err(|_| ApiError::InvalidResponse)?,
+            );
+            cursor = window_end;
+        }
+        Ok(rows)
+    }
+
+    async fn fetch_activity_rows(
+        &self,
+        start: NaiveDate,
+        end: NaiveDate,
+        token: Arc<str>,
+        semaphore: Arc<tokio::sync::Semaphore>,
+        requests: Option<Arc<AtomicUsize>>,
+    ) -> Result<Vec<Activity>> {
+        let mut rows: Vec<_> = (0..(end - start).num_days())
+            .map(|offset| Activity {
+                date: start + chrono::Duration::days(offset),
+                distance_meters: None,
+                active_calories_kcal: None,
+                total_calories_kcal: None,
             })
             .collect();
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS));
         let mut set = tokio::task::JoinSet::new();
         for metric in [
             DailyMetric::Distance,
@@ -263,8 +329,12 @@ impl GoogleClient {
                 let client = self.clone();
                 let permit = semaphore.clone();
                 let token = token.clone();
+                let requests = requests.clone();
                 set.spawn(async move {
                     let _permit = permit.acquire_owned().await.context("semaphore closed")?;
+                    if let Some(counter) = &requests {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                    }
                     let query =
                         HealthQuery::Daily(metric, cursor, window_end, SourceFamily::AllSources);
                     let bytes = client.read_with(&token, &query).await?;
@@ -278,7 +348,7 @@ impl GoogleClient {
             let (metric, cursor, values) = joined.context("daily activity task failed")??;
             let offset = (cursor - start).num_days() as usize;
             for (index, value) in values.into_iter().enumerate() {
-                let day = &mut days[offset + index].values;
+                let day = &mut rows[offset + index];
                 match metric {
                     DailyMetric::Distance => day.distance_meters = value,
                     DailyMetric::ActiveCalories => day.active_calories_kcal = value,
@@ -287,7 +357,7 @@ impl GoogleClient {
                 }
             }
         }
-        Ok(Daily::new(days))
+        Ok(rows)
     }
 
     /// Daily heart rate rollups (avg/min/max bpm) chunked in 14-day windows.
@@ -313,8 +383,29 @@ impl GoogleClient {
         token: Arc<str>,
     ) -> Result<Daily<DayHeartRate>> {
         let today = self.now().date_naive();
-        let mut days = Vec::with_capacity((end - start).num_days() as usize);
         let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS));
+        let rows = self
+            .fetch_heart_rate_rows(start, end, token, semaphore, None)
+            .await?;
+        Ok(Daily::new(
+            rows.into_iter()
+                .map(|values| Day {
+                    complete: values.date < today,
+                    values,
+                })
+                .collect(),
+        ))
+    }
+
+    async fn fetch_heart_rate_rows(
+        &self,
+        start: NaiveDate,
+        end: NaiveDate,
+        token: Arc<str>,
+        semaphore: Arc<tokio::sync::Semaphore>,
+        requests: Option<Arc<AtomicUsize>>,
+    ) -> Result<Vec<DayHeartRate>> {
+        let mut rows = Vec::with_capacity((end - start).num_days() as usize);
         let mut set = tokio::task::JoinSet::new();
         let mut cursor = start;
         while cursor < end {
@@ -324,8 +415,12 @@ impl GoogleClient {
             let client = self.clone();
             let permit = semaphore.clone();
             let token = token.clone();
+            let requests = requests.clone();
             set.spawn(async move {
                 let _permit = permit.acquire_owned().await.context("semaphore closed")?;
+                if let Some(counter) = &requests {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
                 let query = HealthQuery::Daily(
                     DailyMetric::HeartRate,
                     cursor,
@@ -333,20 +428,120 @@ impl GoogleClient {
                     SourceFamily::AllSources,
                 );
                 let bytes = client.read_with(&token, &query).await?;
-                let rows = google_health::parse_daily_heart_rate(&bytes, cursor, window_end)?;
-                Ok::<_, anyhow::Error>(rows)
+                let chunk = google_health::parse_daily_heart_rate(&bytes, cursor, window_end)?;
+                Ok::<_, anyhow::Error>(chunk)
             });
             cursor = window_end;
         }
         while let Some(joined) = set.join_next().await {
-            let rows = joined.context("daily heart rate task failed")??;
-            days.extend(rows.into_iter().map(|row| Day {
-                complete: row.date < today,
-                values: row,
-            }));
+            rows.extend(joined.context("daily heart rate task failed")??);
         }
-        days.sort_unstable_by_key(|day| day.values.date);
-        Ok(Daily::new(days))
+        rows.sort_unstable_by_key(|row| row.date);
+        Ok(rows)
+    }
+
+    async fn fetch_reconciled_sleep(
+        &self,
+        start: NaiveDate,
+        end: NaiveDate,
+        token: Arc<str>,
+        semaphore: Arc<tokio::sync::Semaphore>,
+        requests: Option<Arc<AtomicUsize>>,
+    ) -> Result<Vec<Sleep>> {
+        let filter = RecordKind::Sleep.filter(start, end);
+        let mut records = Vec::new();
+        let mut page_token: Option<String> = None;
+        let mut seen_tokens = HashSet::new();
+        for _ in 0..MAX_SUMMARY_SLEEP_PAGES {
+            let bytes = {
+                let _permit = semaphore.acquire().await.context("semaphore closed")?;
+                if let Some(counter) = &requests {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+                let query = HealthQuery::Records {
+                    kind: RecordKind::Sleep,
+                    filter: &filter,
+                    page_token: page_token.as_deref(),
+                    reconciled: true,
+                };
+                self.read_with(&token, &query).await?
+            };
+            let page = google_health::parse_records::<Sleep>(&bytes, RecordKind::Sleep)?;
+            records.extend(page.records);
+            if !page.has_more {
+                return Ok(records);
+            }
+            let Some(next) = page.next_page_token else {
+                bail!(ApiError::InvalidResponse);
+            };
+            if next.len() > 4096 || !seen_tokens.insert(next.clone()) {
+                bail!(ApiError::InvalidResponse);
+            }
+            page_token = Some(next);
+        }
+        bail!(ApiError::InvalidResponse)
+    }
+
+    /// Multi-metric daily summary across requested metrics with shared bounded concurrency.
+    pub(crate) async fn health_summary(
+        &self,
+        start: NaiveDate,
+        last: NaiveDate,
+        metrics: &[SummaryMetric],
+    ) -> Result<(HealthSummary, usize)> {
+        let today = self.now().date_naive();
+        let end = summary::summary_range_end(start, last, today)?;
+        let (token, scopes) = self.token_and_scopes().await?;
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS));
+        let requests = Arc::new(AtomicUsize::new(0));
+
+        let budget = Duration::from_secs(180);
+        let (steps, activity, heart_rate, sleep) = tokio::join!(
+            run_summary_metric(metrics, SummaryMetric::Steps, &scopes, budget, || {
+                self.fetch_steps_rows(
+                    start,
+                    end,
+                    token.clone(),
+                    semaphore.clone(),
+                    Some(requests.clone()),
+                )
+            }),
+            run_summary_metric(metrics, SummaryMetric::Activity, &scopes, budget, || {
+                self.fetch_activity_rows(
+                    start,
+                    end,
+                    token.clone(),
+                    semaphore.clone(),
+                    Some(requests.clone()),
+                )
+            }),
+            run_summary_metric(metrics, SummaryMetric::HeartRate, &scopes, budget, || {
+                self.fetch_heart_rate_rows(
+                    start,
+                    end,
+                    token.clone(),
+                    semaphore.clone(),
+                    Some(requests.clone()),
+                )
+            }),
+            run_summary_metric(metrics, SummaryMetric::Sleep, &scopes, budget, || {
+                self.fetch_reconciled_sleep(
+                    start,
+                    end,
+                    token.clone(),
+                    semaphore.clone(),
+                    Some(requests.clone()),
+                )
+            }),
+        );
+        let inputs = SummaryInputs {
+            steps,
+            activity,
+            heart_rate,
+            sleep,
+        };
+        let summary = summary::build_summary(start, last, today, metrics.to_vec(), inputs)?;
+        Ok((summary, requests.load(Ordering::Relaxed)))
     }
 
     pub(crate) async fn records<T: Record>(
@@ -387,4 +582,51 @@ pub(crate) fn date_range_end(
         bail!("at most {MAX_DAILY_DAYS} days per call");
     }
     last.succ_opt().context("end_date overflows")
+}
+
+pub(super) async fn run_summary_metric<T, F, Fut>(
+    metrics: &[SummaryMetric],
+    metric: SummaryMetric,
+    scopes: &[String],
+    budget: Duration,
+    fetch: F,
+) -> Option<MetricOutcome<T>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    if !metrics.contains(&metric) {
+        return None;
+    }
+    if !scopes.iter().any(|s| s == metric.scope()) {
+        return Some(missing_scope_outcome(metric.scope()));
+    }
+    Some(match tokio::time::timeout(budget, fetch()).await {
+        Ok(Ok(rows)) => MetricOutcome::Ok(rows),
+        Ok(Err(err)) => classify_metric_error(err),
+        Err(_) => MetricOutcome::Error("Google health summary metric timed out".into()),
+    })
+}
+
+fn missing_scope_outcome<T>(scope: &str) -> MetricOutcome<T> {
+    MetricOutcome::PermissionDenied(format!(
+        "PERMISSION_DENIED: required Google read scope {scope} was not granted; reconnect using google auth --reconsent"
+    ))
+}
+
+fn classify_metric_error<T>(error: anyhow::Error) -> MetricOutcome<T> {
+    let message = format!("{error:#}");
+    if error
+        .downcast_ref::<ApiError>()
+        .is_some_and(|e| *e == ApiError::PermissionDenied)
+        || message.contains("was not granted")
+    {
+        MetricOutcome::PermissionDenied(if message.starts_with("PERMISSION_DENIED") {
+            message
+        } else {
+            format!("PERMISSION_DENIED: {message}")
+        })
+    } else {
+        MetricOutcome::Error(message)
+    }
 }
