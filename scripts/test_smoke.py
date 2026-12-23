@@ -13,11 +13,13 @@ class SmokeTests(unittest.TestCase):
     def test_windows(self):
         cases = list(smoke['cases'](datetime(2026, 10, 9, tzinfo=timezone.utc)))
         self.assertEqual({name for name, _, _ in cases},
-                         {*smoke['DAILY'], *smoke['SUMMARY'], *smoke['RECORDS']})
+                         {*smoke['DAILY'], *smoke['SUMMARY'], *smoke['TRENDS'], *smoke['RECORDS']})
         self.assertEqual({label for name, label, _ in cases if name == 'daily'},
                          {'1d', '7d', '30d', '92d'})
         self.assertEqual({label for name, label, _ in cases if name == 'health_summary'},
                          {'1d', '7d', '30d'})
+        self.assertEqual({label for name, label, _ in cases if name == 'health_trends'},
+                         {'7d', '14d', '30d'})
         self.assertEqual({args['metric'] for name, _, args in cases if name == 'body'},
                          {'weight', 'height', 'body_fat'})
 
@@ -66,6 +68,34 @@ class SmokeTests(unittest.TestCase):
         summary['metrics']['heart_rate'].update(status='error', error='TEMPORARY_FAILURE: retry')
         with self.assertRaises(smoke['SmokeFailure']):
             probe(client, 'health_summary', args)
+
+    def test_health_trends_periods_and_errors(self):
+        client = Mock()
+        args = dict(window_days=7, end_date='2026-10-08')
+        empty_stats = dict(observed_days=0, missing_days=7, missing_rate=1.0,
+                           mean=None, median=None, min=None, max=None)
+        days = [dict(date=f'2026-10-0{i}', value=None, rolling_mean_7d=None) for i in range(2, 9)]
+        trends = {
+            'window_days': 7,
+            'previous_period': dict(start_date='2026-09-25', end_date='2026-10-01'),
+            'current_period': dict(start_date='2026-10-02', end_date='2026-10-08'),
+            'requested_metrics': ['steps', 'heart_rate'],
+            'metrics': {
+                'steps': dict(status='ok', error=None,
+                              series=dict(steps=dict(current=dict(empty_stats),
+                                                     previous=dict(empty_stats),
+                                                     change=None, percent_change=None, days=days))),
+                'heart_rate': dict(status='permission_denied', error='PERMISSION_DENIED: missing',
+                                   series=None),
+            },
+        }
+        client.call.return_value = trends
+        self.assertFalse(probe(client, 'health_trends', args))
+        trends['metrics']['steps']['series']['steps']['current'].update(observed_days=1, missing_days=6)
+        self.assertTrue(probe(client, 'health_trends', args))
+        trends['metrics']['heart_rate'].update(status='error', error='TEMPORARY_FAILURE: retry')
+        with self.assertRaises(smoke['SmokeFailure']):
+            probe(client, 'health_trends', args)
 
 
 if __name__ == '__main__':

@@ -18,6 +18,7 @@ use crate::{
         DailyMetric, DaySteps, RecordKind,
     },
     summary::{self, HealthSummary, SummaryMetric},
+    trends::{self, HealthTrends},
 };
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -34,6 +35,18 @@ struct SummaryParams {
     start_date: String,
     /// Inclusive local end date in YYYY-MM-DD format; at most today, at most 31 days.
     end_date: String,
+    /// Metrics to include: steps, activity, heart_rate, sleep (defaults to all four when omitted).
+    #[serde(default)]
+    metrics: Option<Vec<SummaryMetric>>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct TrendsParams {
+    /// Period length in completed local days: 7, 14, or 30.
+    window_days: i64,
+    /// Inclusive last day of the current period in YYYY-MM-DD format; defaults to yesterday and must be before today.
+    #[serde(default)]
+    end_date: Option<String>,
     /// Metrics to include: steps, activity, heart_rate, sleep (defaults to all four when omitted).
     #[serde(default)]
     metrics: Option<Vec<SummaryMetric>>,
@@ -379,6 +392,32 @@ impl HealthMcpServer {
     }
 
     #[tool(
+        name = "health_trends",
+        description = "Compares two adjacent, equal periods of completed local days (window_days: 7, 14, or 30; end_date defaults to yesterday and excludes today) across steps, activity (distance_meters, active_calories_kcal, total_calories_kcal; active is included in total), heart_rate (actual avg/min/max bpm, not resting HR), and reconciled sleep (minutes_asleep by local wake date, null if any session is incomplete). Reports per-series coverage, extrema, mean/median (when at least half the window is observed), mean change, percent change (null on zero or missing baseline), and trailing 7-day rolling means. Missing permissions or failed queries return status != ok and series: null rather than missing days."
+    )]
+    #[tracing::instrument(skip(self, params), fields(tool = "health_trends"), err)]
+    async fn health_trends(
+        &self,
+        Parameters(params): Parameters<TrendsParams>,
+    ) -> std::result::Result<Json<HealthTrends>, String> {
+        let started = Instant::now();
+        let end_date = params.end_date.as_deref().map(parse_date).transpose()?;
+        trends::resolve_range(params.window_days, end_date, self.client.now().date_naive())
+            .map_err(display_error)?;
+        let metrics = summary::normalize_metrics(params.metrics).map_err(display_error)?;
+        let result = self
+            .client
+            .health_trends(params.window_days, end_date, &metrics)
+            .await;
+        let (windows, response) = match result {
+            Ok((trends, requests)) => (requests, Ok(Json(trends))),
+            Err(err) => (0, Err(display_error(err))),
+        };
+        log_tool("health_trends", windows, started, response.is_ok());
+        response
+    }
+
+    #[tool(
         name = "status",
         description = "Cached Google Health connection state; no health values and no network access."
     )]
@@ -563,12 +602,23 @@ mod tests {
                 assert_eq!(schema["type"], "object", "{}", tool.name);
                 let key = match tool.name.as_ref() {
                     "daily" | "daily_activity" | "daily_heart_rate" | "health_summary" => "days",
+                    "health_trends" => "current_period",
                     "status" => "configured",
                     _ => "records",
                 };
                 assert!(schema["properties"].get(key).is_some(), "{}", tool.name);
                 if tool.name.as_ref() == "health_summary" {
                     assert!(schema["properties"].get("metrics").is_some());
+                }
+                if tool.name.as_ref() == "health_trends" {
+                    for prop in [
+                        "window_days",
+                        "previous_period",
+                        "requested_metrics",
+                        "metrics",
+                    ] {
+                        assert!(schema["properties"].get(prop).is_some(), "missing {prop}");
+                    }
                 }
                 tool.name.to_string()
             })
@@ -584,6 +634,7 @@ mod tests {
                 "daily_spo2",
                 "exercise",
                 "health_summary",
+                "health_trends",
                 "heart_rate",
                 "sleep",
                 "status"
@@ -671,6 +722,23 @@ mod tests {
                 "health_summary",
                 json!({"start_date":"2026-10-01","end_date":"2026-10-02","metrics":["spo2"]}),
             ),
+            ("health_trends", json!({"window_days":0})),
+            ("health_trends", json!({"window_days":10})),
+            ("health_trends", json!({"window_days":31})),
+            (
+                "health_trends",
+                json!({"window_days":7,"end_date":"2026/10/01"}),
+            ),
+            (
+                "health_trends",
+                json!({"window_days":7,"end_date":"2026-12-17"}),
+            ),
+            (
+                "health_trends",
+                json!({"window_days":7,"end_date":"2999-01-01"}),
+            ),
+            ("health_trends", json!({"window_days":7,"metrics":[]})),
+            ("health_trends", json!({"window_days":7,"metrics":["spo2"]})),
         ] {
             let result = client
                 .call_tool(CallToolRequestParams::new(tool).with_arguments(call_args(arguments)))
@@ -907,6 +975,55 @@ mod tests {
         assert_eq!(steps_only["requested_metrics"], json!(["steps"]));
         assert!(steps_only["metrics"].get("steps").is_some());
         assert!(steps_only["metrics"].get("sleep").is_none());
+
+        // End-to-end health_trends returns identical text/structured JSON and matches daily values.
+        let trends = text_json(
+            &client
+                .call_tool(
+                    CallToolRequestParams::new("health_trends").with_arguments(call_args(json!({
+                        "window_days": 7, "end_date": "2026-10-10"
+                    }))),
+                )
+                .await?,
+        );
+        assert_eq!(trends["window_days"], 7);
+        assert_eq!(
+            trends["previous_period"],
+            json!({"start_date": "2026-09-27", "end_date": "2026-10-03"})
+        );
+        assert_eq!(
+            trends["current_period"],
+            json!({"start_date": "2026-10-04", "end_date": "2026-10-10"})
+        );
+        assert_eq!(
+            trends["metrics"]["steps"]["series"]["steps"]["days"][6]["value"],
+            2500.0
+        );
+        assert_eq!(
+            trends["metrics"]["heart_rate"]["series"]["avg_bpm"]["days"][6]["value"],
+            68.5
+        );
+        assert_eq!(
+            trends["metrics"]["sleep"]["series"]["minutes_asleep"]["days"][6]["value"],
+            450.0
+        );
+        assert_eq!(
+            trends["metrics"]["activity"]["series"]["distance_meters"]["current"]["missing_days"],
+            7
+        );
+
+        let trends_steps = text_json(
+            &client
+                .call_tool(
+                    CallToolRequestParams::new("health_trends").with_arguments(call_args(json!({
+                        "window_days": 7, "end_date": "2026-10-10", "metrics": ["steps"]
+                    }))),
+                )
+                .await?,
+        );
+        assert_eq!(trends_steps["requested_metrics"], json!(["steps"]));
+        assert!(trends_steps["metrics"].get("steps").is_some());
+        assert!(trends_steps["metrics"].get("sleep").is_none());
 
         client.cancel().await?;
         let _ = shutdown_tx.send(());
