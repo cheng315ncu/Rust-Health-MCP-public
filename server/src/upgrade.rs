@@ -132,7 +132,14 @@ mod tests {
                 .unwrap()
                 .upgrade
         );
+        assert!(matches!(
+            crate::Cli::try_parse_from(["health-mcp", "upgrade"])
+                .unwrap()
+                .command,
+            Some(crate::Command::Upgrade)
+        ));
         assert!(crate::Cli::try_parse_from(["health-mcp", "--upgrade", "serve"]).is_err());
+        assert!(crate::Cli::try_parse_from(["health-mcp", "upgrade", "serve"]).is_err());
         assert!(crate::Cli::try_parse_from(["health-mcp"]).is_err());
     }
 

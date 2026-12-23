@@ -50,7 +50,7 @@ cargo install --path . --locked
 
 ### Upgrade
 
-Starting with v0.5.1, run `health-mcp --upgrade` to install the latest stable GitHub release. For v0.5.0 and earlier, install a newer release manually once to get the flag.
+Run `health-mcp upgrade` (v0.6.0 and later) to install the latest stable GitHub release. On v0.5.1, run `health-mcp --upgrade`; later versions still accept that flag. For v0.5.0 and earlier, install a newer release manually once.
 
 The command needs `tar` and write access to the executable’s directory. It checks the archive’s SHA-256 and runs the downloaded binary with `--version` before replacing the current executable. It skips equal or older versions. Restart any running server to use the new version. Google credentials stay in place.
 

@@ -21,8 +21,8 @@ const DEFAULT_PORT: u16 = 8213;
     about = "Device-agnostic wearable data over MCP (Google Health today)"
 )]
 struct Cli {
-    /// Install the latest stable GitHub release over this executable.
-    #[arg(long)]
+    /// Alias for `upgrade`, kept because v0.5.1 shipped only this flag.
+    #[arg(long, hide = true)]
     upgrade: bool,
 
     #[command(subcommand)]
@@ -38,6 +38,8 @@ enum Command {
     },
     /// Serve MCP on 127.0.0.1 (HEALTH_MCP_PORT, default 8213).
     Serve,
+    /// Install the latest stable GitHub release over this executable.
+    Upgrade,
 }
 
 #[tokio::main]
@@ -60,7 +62,7 @@ async fn run(cli: Cli) -> Result<()> {
     if cli.upgrade {
         return upgrade::run().await;
     }
-    match cli.command.context("expected a command or --upgrade")? {
+    match cli.command.context("expected a command")? {
         Command::Google { command } => google_auth::run(command).await,
         Command::Serve => {
             let port = configured_port()?;
@@ -72,6 +74,7 @@ async fn run(cli: Cli) -> Result<()> {
             tracing::info!(port, "serving MCP on http://127.0.0.1:{port}/mcp");
             mcp::serve(listener, shutdown_signal()).await
         }
+        Command::Upgrade => upgrade::run().await,
     }
 }
 
