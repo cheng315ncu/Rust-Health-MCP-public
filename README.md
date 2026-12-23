@@ -29,7 +29,7 @@ Open [GitHub Releases](https://github.com/cheng315ncu/Rust-Health-MCP-public/rel
 In the download directory, set `archive` to the exact filename you downloaded. Verify the checksum **before** extracting. The commands below install only if verification succeeds:
 
 ```sh
-archive=health-mcp-v0.5.1-linux-x86_64.tar.gz
+archive=health-mcp-v0.6.0-linux-x86_64.tar.gz
 shasum -a 256 -c "$archive.sha256" &&
   tar -xzf "$archive" health-mcp &&
   mkdir -p "$HOME/.local/bin" &&
