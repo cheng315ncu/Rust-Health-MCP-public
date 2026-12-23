@@ -223,6 +223,33 @@ pub(crate) struct HealthSummary {
     pub(crate) days: Vec<SummaryDay>,
 }
 
+pub(crate) struct AlignedDays {
+    pub(crate) steps: Option<MetricOutcome<Vec<Option<i64>>>>,
+    pub(crate) activity: Option<MetricOutcome<Vec<Option<DayActivity>>>>,
+    pub(crate) heart_rate: Option<MetricOutcome<Vec<Option<DayHeartRateSummary>>>>,
+    pub(crate) sleep: Option<MetricOutcome<Vec<Option<DaySleep>>>>,
+}
+
+/// Aligns raw metric outcomes onto `[start, end)` without enforcing `MAX_SUMMARY_DAYS`.
+/// Sleep intervals are deduplicated across the entire fetched range before bucketing by day.
+pub(crate) fn align_inputs(start: NaiveDate, end: NaiveDate, inputs: SummaryInputs) -> AlignedDays {
+    let day_count = (end - start).num_days().max(0) as usize;
+    AlignedDays {
+        steps: inputs
+            .steps
+            .map(|outcome| align_steps(outcome, start, end, day_count)),
+        activity: inputs
+            .activity
+            .map(|outcome| align_activity(outcome, start, end, day_count)),
+        heart_rate: inputs
+            .heart_rate
+            .map(|outcome| align_heart_rate(outcome, start, end, day_count)),
+        sleep: inputs
+            .sleep
+            .map(|outcome| align_sleep(outcome, start, end, day_count)),
+    }
+}
+
 pub(crate) fn build_summary(
     start: NaiveDate,
     last: NaiveDate,
@@ -246,30 +273,19 @@ pub(crate) fn build_summary(
         })
         .collect();
 
+    let aligned = align_inputs(start, end, inputs);
     let mut reports = MetricReports::default();
-    if let Some(outcome) = inputs.steps {
-        reports.steps = Some(apply_steps(outcome, start, end, requested_days, &mut days));
+    if let Some(outcome) = aligned.steps {
+        reports.steps = Some(summarize_steps(outcome, requested_days, &mut days));
     }
-    if let Some(outcome) = inputs.activity {
-        reports.activity = Some(apply_activity(
-            outcome,
-            start,
-            end,
-            requested_days,
-            &mut days,
-        ));
+    if let Some(outcome) = aligned.activity {
+        reports.activity = Some(summarize_activity(outcome, requested_days, &mut days));
     }
-    if let Some(outcome) = inputs.heart_rate {
-        reports.heart_rate = Some(apply_heart_rate(
-            outcome,
-            start,
-            end,
-            requested_days,
-            &mut days,
-        ));
+    if let Some(outcome) = aligned.heart_rate {
+        reports.heart_rate = Some(summarize_heart_rate(outcome, requested_days, &mut days));
     }
-    if let Some(outcome) = inputs.sleep {
-        reports.sleep = Some(apply_sleep(outcome, start, end, requested_days, &mut days));
+    if let Some(outcome) = aligned.sleep {
+        reports.sleep = Some(summarize_sleep(outcome, requested_days, &mut days));
     }
 
     Ok(HealthSummary {
@@ -288,15 +304,37 @@ fn day_index(date: NaiveDate, start: NaiveDate, end: NaiveDate) -> Option<usize>
     (date >= start && date < end).then(|| (date - start).num_days() as usize)
 }
 
-fn apply_steps(
+fn empty_days<T>(day_count: usize) -> Vec<Option<T>> {
+    (0..day_count).map(|_| None).collect()
+}
+
+fn align_steps(
     outcome: MetricOutcome<Vec<DaySteps>>,
     start: NaiveDate,
     end: NaiveDate,
+    day_count: usize,
+) -> MetricOutcome<Vec<Option<i64>>> {
+    let rows = match outcome {
+        MetricOutcome::Ok(rows) => rows,
+        MetricOutcome::PermissionDenied(err) => return MetricOutcome::PermissionDenied(err),
+        MetricOutcome::Error(err) => return MetricOutcome::Error(err),
+    };
+    let mut per_day = empty_days(day_count);
+    for row in rows {
+        if let Some(index) = day_index(row.date, start, end) {
+            per_day[index] = row.steps;
+        }
+    }
+    MetricOutcome::Ok(per_day)
+}
+
+fn summarize_steps(
+    outcome: MetricOutcome<Vec<Option<i64>>>,
     requested_days: usize,
     days: &mut [SummaryDay],
 ) -> MetricReport<StepsStats> {
-    let rows = match outcome {
-        MetricOutcome::Ok(rows) => rows,
+    let per_day = match outcome {
+        MetricOutcome::Ok(per_day) => per_day,
         MetricOutcome::PermissionDenied(err) => {
             return MetricReport::permission_denied(requested_days, err)
         }
@@ -306,15 +344,12 @@ fn apply_steps(
     let mut total = 0i64;
     let mut min_val: Option<i64> = None;
     let mut max_val: Option<i64> = None;
-    for row in rows {
-        let Some(index) = day_index(row.date, start, end) else {
-            continue;
-        };
-        days[index].steps = row.steps;
-        if let Some(count) = row.steps {
+    for (day, steps) in days.iter_mut().zip(per_day) {
+        day.steps = steps;
+        if let Some(count) = steps {
             let Some(sum) = total.checked_add(count) else {
-                for day in days.iter_mut() {
-                    day.steps = None;
+                for clear in days.iter_mut() {
+                    clear.steps = None;
                 }
                 return MetricReport::failed(requested_days, ApiError::InvalidResponse.to_string());
             };
@@ -356,24 +391,18 @@ impl FloatAccumulator {
     }
 }
 
-fn apply_activity(
+fn align_activity(
     outcome: MetricOutcome<Vec<Activity>>,
     start: NaiveDate,
     end: NaiveDate,
-    requested_days: usize,
-    days: &mut [SummaryDay],
-) -> MetricReport<ActivityStats> {
+    day_count: usize,
+) -> MetricOutcome<Vec<Option<DayActivity>>> {
     let rows = match outcome {
         MetricOutcome::Ok(rows) => rows,
-        MetricOutcome::PermissionDenied(err) => {
-            return MetricReport::permission_denied(requested_days, err)
-        }
-        MetricOutcome::Error(err) => return MetricReport::failed(requested_days, err),
+        MetricOutcome::PermissionDenied(err) => return MetricOutcome::PermissionDenied(err),
+        MetricOutcome::Error(err) => return MetricOutcome::Error(err),
     };
-    let mut observed = 0usize;
-    let mut distance = FloatAccumulator::default();
-    let mut active = FloatAccumulator::default();
-    let mut total = FloatAccumulator::default();
+    let mut per_day = empty_days(day_count);
     for row in rows {
         let Some(index) = day_index(row.date, start, end) else {
             continue;
@@ -384,15 +413,39 @@ fn apply_activity(
         {
             continue;
         }
-        observed += 1;
-        distance.push(row.distance_meters);
-        active.push(row.active_calories_kcal);
-        total.push(row.total_calories_kcal);
-        days[index].activity = Some(DayActivity {
+        per_day[index] = Some(DayActivity {
             distance_meters: row.distance_meters,
             active_calories_kcal: row.active_calories_kcal,
             total_calories_kcal: row.total_calories_kcal,
         });
+    }
+    MetricOutcome::Ok(per_day)
+}
+
+fn summarize_activity(
+    outcome: MetricOutcome<Vec<Option<DayActivity>>>,
+    requested_days: usize,
+    days: &mut [SummaryDay],
+) -> MetricReport<ActivityStats> {
+    let per_day = match outcome {
+        MetricOutcome::Ok(per_day) => per_day,
+        MetricOutcome::PermissionDenied(err) => {
+            return MetricReport::permission_denied(requested_days, err)
+        }
+        MetricOutcome::Error(err) => return MetricReport::failed(requested_days, err),
+    };
+    let mut observed = 0usize;
+    let mut distance = FloatAccumulator::default();
+    let mut active = FloatAccumulator::default();
+    let mut total = FloatAccumulator::default();
+    for (day, activity) in days.iter_mut().zip(per_day) {
+        if let Some(a) = activity {
+            observed += 1;
+            distance.push(a.distance_meters);
+            active.push(a.active_calories_kcal);
+            total.push(a.total_calories_kcal);
+            day.activity = Some(a);
+        }
     }
     let summary = (observed > 0).then(|| ActivityStats {
         distance_meters: distance.finish(),
@@ -402,15 +455,41 @@ fn apply_activity(
     MetricReport::ok(requested_days, observed, summary)
 }
 
-fn apply_heart_rate(
+fn align_heart_rate(
     outcome: MetricOutcome<Vec<DayHeartRate>>,
     start: NaiveDate,
     end: NaiveDate,
+    day_count: usize,
+) -> MetricOutcome<Vec<Option<DayHeartRateSummary>>> {
+    let rows = match outcome {
+        MetricOutcome::Ok(rows) => rows,
+        MetricOutcome::PermissionDenied(err) => return MetricOutcome::PermissionDenied(err),
+        MetricOutcome::Error(err) => return MetricOutcome::Error(err),
+    };
+    let mut per_day = empty_days(day_count);
+    for row in rows {
+        let Some(index) = day_index(row.date, start, end) else {
+            continue;
+        };
+        if row.avg_bpm.is_none() && row.min_bpm.is_none() && row.max_bpm.is_none() {
+            continue;
+        }
+        per_day[index] = Some(DayHeartRateSummary {
+            avg_bpm: row.avg_bpm,
+            min_bpm: row.min_bpm,
+            max_bpm: row.max_bpm,
+        });
+    }
+    MetricOutcome::Ok(per_day)
+}
+
+fn summarize_heart_rate(
+    outcome: MetricOutcome<Vec<Option<DayHeartRateSummary>>>,
     requested_days: usize,
     days: &mut [SummaryDay],
 ) -> MetricReport<HeartRateStats> {
-    let rows = match outcome {
-        MetricOutcome::Ok(rows) => rows,
+    let per_day = match outcome {
+        MetricOutcome::Ok(per_day) => per_day,
         MetricOutcome::PermissionDenied(err) => {
             return MetricReport::permission_denied(requested_days, err)
         }
@@ -420,26 +499,18 @@ fn apply_heart_rate(
     let mut avg = FloatAccumulator::default();
     let mut min_bpm: Option<f64> = None;
     let mut max_bpm: Option<f64> = None;
-    for row in rows {
-        let Some(index) = day_index(row.date, start, end) else {
-            continue;
-        };
-        if row.avg_bpm.is_none() && row.min_bpm.is_none() && row.max_bpm.is_none() {
-            continue;
+    for (day, hr) in days.iter_mut().zip(per_day) {
+        if let Some(h) = hr {
+            observed += 1;
+            avg.push(h.avg_bpm);
+            if let Some(lo) = h.min_bpm {
+                min_bpm = Some(min_bpm.map_or(lo, |m| m.min(lo)));
+            }
+            if let Some(hi) = h.max_bpm {
+                max_bpm = Some(max_bpm.map_or(hi, |m| m.max(hi)));
+            }
+            day.heart_rate = Some(h);
         }
-        observed += 1;
-        avg.push(row.avg_bpm);
-        if let Some(lo) = row.min_bpm {
-            min_bpm = Some(min_bpm.map_or(lo, |m| m.min(lo)));
-        }
-        if let Some(hi) = row.max_bpm {
-            max_bpm = Some(max_bpm.map_or(hi, |m| m.max(hi)));
-        }
-        days[index].heart_rate = Some(DayHeartRateSummary {
-            avg_bpm: row.avg_bpm,
-            min_bpm: row.min_bpm,
-            max_bpm: row.max_bpm,
-        });
     }
     let summary = (observed > 0).then(|| HeartRateStats {
         mean_daily_avg_bpm: avg.finish().map(|s| s.daily_avg),
@@ -509,31 +580,28 @@ fn add_opt(acc: Option<i64>, value: Option<i64>) -> Result<Option<i64>> {
     }
 }
 
-fn apply_sleep(
+fn align_sleep(
     outcome: MetricOutcome<Vec<Sleep>>,
     start: NaiveDate,
     end: NaiveDate,
-    requested_days: usize,
-    days: &mut [SummaryDay],
-) -> MetricReport<SleepStats> {
+    day_count: usize,
+) -> MetricOutcome<Vec<Option<DaySleep>>> {
     let records = match outcome {
         MetricOutcome::Ok(records) => records,
-        MetricOutcome::PermissionDenied(err) => {
-            return MetricReport::permission_denied(requested_days, err)
-        }
-        MetricOutcome::Error(err) => return MetricReport::failed(requested_days, err),
+        MetricOutcome::PermissionDenied(err) => return MetricOutcome::PermissionDenied(err),
+        MetricOutcome::Error(err) => return MetricOutcome::Error(err),
     };
 
     let mut parsed = Vec::with_capacity(records.len());
     for record in &records {
         let Ok(session) = parse_sleep_session(record) else {
-            return MetricReport::failed(requested_days, ApiError::InvalidResponse.to_string());
+            return MetricOutcome::Error(ApiError::InvalidResponse.to_string());
         };
         parsed.push(session);
     }
 
     // Deduplicate identical or overlapping physical intervals before daily alignment
-    // so multi-source leaks cannot double-count across a day or midnight boundary.
+    // so multi-source leaks cannot double-count across a day or period boundary.
     parsed.sort_by(|a, b| {
         b.main_sleep
             .cmp(&a.main_sleep)
@@ -553,7 +621,7 @@ fn apply_sleep(
         }
     }
 
-    let mut per_day: Vec<Option<DaySleep>> = (0..requested_days).map(|_| None).collect();
+    let mut per_day: Vec<Option<DaySleep>> = empty_days(day_count);
     for session in kept {
         let Some(index) = day_index(session.wake_date, start, end) else {
             continue;
@@ -565,22 +633,38 @@ fn apply_sleep(
             minutes_awake: Some(0),
         });
         let Ok(asleep) = add_opt(entry.minutes_asleep, session.minutes_asleep) else {
-            return MetricReport::failed(requested_days, ApiError::InvalidResponse.to_string());
+            return MetricOutcome::Error(ApiError::InvalidResponse.to_string());
         };
         let Ok(period) = add_opt(
             entry.minutes_in_sleep_period,
             session.minutes_in_sleep_period,
         ) else {
-            return MetricReport::failed(requested_days, ApiError::InvalidResponse.to_string());
+            return MetricOutcome::Error(ApiError::InvalidResponse.to_string());
         };
         let Ok(awake) = add_opt(entry.minutes_awake, session.minutes_awake) else {
-            return MetricReport::failed(requested_days, ApiError::InvalidResponse.to_string());
+            return MetricOutcome::Error(ApiError::InvalidResponse.to_string());
         };
         entry.sessions += 1;
         entry.minutes_asleep = asleep;
         entry.minutes_in_sleep_period = period;
         entry.minutes_awake = awake;
     }
+
+    MetricOutcome::Ok(per_day)
+}
+
+fn summarize_sleep(
+    outcome: MetricOutcome<Vec<Option<DaySleep>>>,
+    requested_days: usize,
+    days: &mut [SummaryDay],
+) -> MetricReport<SleepStats> {
+    let per_day = match outcome {
+        MetricOutcome::Ok(per_day) => per_day,
+        MetricOutcome::PermissionDenied(err) => {
+            return MetricReport::permission_denied(requested_days, err)
+        }
+        MetricOutcome::Error(err) => return MetricReport::failed(requested_days, err),
+    };
 
     let mut observed = 0usize;
     let mut total_sessions = 0usize;
@@ -1041,6 +1125,302 @@ mod tests {
         assert_eq!(sleep.missing_days, None);
         assert_eq!(sleep.error.as_deref(), Some("TEMPORARY_FAILURE"));
         assert!(summary.metrics.activity.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn pins_complete_health_summary_json_before_alignment_refactor() -> Result<()> {
+        let start = d(2026, 10, 8);
+        let today = d(2026, 10, 10);
+        let sleep_records = parse_sleep(json!([
+            // Secondary overlapping session: must be dropped in favor of mainSleep.
+            {"sleep":{"interval":{"startTime":"2026-10-07T15:10:00Z","endTime":"2026-10-07T22:50:00Z","endUtcOffset":"28800s"},
+             "summary":{"minutesAsleep":"400","minutesInSleepPeriod":"440","minutesAwake":"40"},
+             "metadata":{"mainSleep":false}}},
+            {"sleep":{"interval":{"startTime":"2026-10-07T15:00:00Z","endTime":"2026-10-07T23:00:00Z","endUtcOffset":"28800s"},
+             "summary":{"minutesAsleep":"450","minutesInSleepPeriod":"480","minutesAwake":"30"},
+             "metadata":{"mainSleep":true}}},
+            {"sleep":{"interval":{"startTime":"2026-10-07T15:00:00Z","endTime":"2026-10-07T23:00:00Z","endUtcOffset":"28800s"},
+             "summary":{"minutesAsleep":"450","minutesInSleepPeriod":"480","minutesAwake":"30"},
+             "metadata":{"mainSleep":true}}},
+            // Afternoon nap on Oct 8 wake date: kept.
+            {"sleep":{"interval":{"startTime":"2026-10-08T05:00:00Z","endTime":"2026-10-08T05:30:00Z","endUtcOffset":"28800s"},
+             "summary":{"minutesAsleep":"25","minutesInSleepPeriod":"30","minutesAwake":"5"},
+             "metadata":{"nap":true}}},
+            // Oct 10 observed zero sleep.
+            {"sleep":{"interval":{"startTime":"2026-10-09T22:00:00Z","endTime":"2026-10-09T22:15:00Z","endUtcOffset":"28800s"},
+             "summary":{"minutesAsleep":"0","minutesInSleepPeriod":"15","minutesAwake":"15"}}}
+        ]));
+        let full = build_summary(
+            start,
+            today,
+            today,
+            SummaryMetric::ALL.to_vec(),
+            SummaryInputs {
+                steps: Some(MetricOutcome::Ok(vec![
+                    DaySteps {
+                        date: start,
+                        steps: Some(6000),
+                        presence: "observed",
+                    },
+                    DaySteps {
+                        date: d(2026, 10, 9),
+                        steps: None,
+                        presence: "no_observation",
+                    },
+                    DaySteps {
+                        date: today,
+                        steps: Some(0),
+                        presence: "true_zero",
+                    },
+                ])),
+                activity: Some(MetricOutcome::Ok(vec![
+                    Activity {
+                        date: start,
+                        distance_meters: Some(4200.0),
+                        active_calories_kcal: Some(250.5),
+                        total_calories_kcal: Some(1900.0),
+                    },
+                    Activity {
+                        date: d(2026, 10, 9),
+                        distance_meters: None,
+                        active_calories_kcal: None,
+                        total_calories_kcal: None,
+                    },
+                    Activity {
+                        date: today,
+                        distance_meters: Some(0.0),
+                        active_calories_kcal: None,
+                        total_calories_kcal: Some(0.0),
+                    },
+                ])),
+                heart_rate: Some(MetricOutcome::Ok(vec![
+                    DayHeartRate {
+                        date: start,
+                        avg_bpm: Some(64.0),
+                        min_bpm: Some(50.0),
+                        max_bpm: Some(112.0),
+                    },
+                    DayHeartRate {
+                        date: today,
+                        avg_bpm: Some(70.0),
+                        min_bpm: None,
+                        max_bpm: Some(120.0),
+                    },
+                ])),
+                sleep: Some(MetricOutcome::Ok(sleep_records)),
+            },
+        )?;
+        assert_eq!(
+            serde_json::to_value(&full)?,
+            json!({
+                "source": "google-health",
+                "source_family": "all-sources",
+                "start_date": "2026-10-08",
+                "end_date": "2026-10-10",
+                "requested_days": 3,
+                "requested_metrics": ["steps", "activity", "heart_rate", "sleep"],
+                "metrics": {
+                    "steps": {
+                        "status": "ok",
+                        "requested_days": 3,
+                        "observed_days": 2,
+                        "missing_days": 1,
+                        "error": null,
+                        "summary": {
+                            "total": 6000,
+                            "daily_avg": 3000.0,
+                            "min": 0,
+                            "max": 6000
+                        }
+                    },
+                    "activity": {
+                        "status": "ok",
+                        "requested_days": 3,
+                        "observed_days": 2,
+                        "missing_days": 1,
+                        "error": null,
+                        "summary": {
+                            "distance_meters": { "observed_days": 2, "total": 4200.0, "daily_avg": 2100.0 },
+                            "active_calories_kcal": { "observed_days": 1, "total": 250.5, "daily_avg": 250.5 },
+                            "total_calories_kcal": { "observed_days": 2, "total": 1900.0, "daily_avg": 950.0 }
+                        }
+                    },
+                    "heart_rate": {
+                        "status": "ok",
+                        "requested_days": 3,
+                        "observed_days": 2,
+                        "missing_days": 1,
+                        "error": null,
+                        "summary": {
+                            "mean_daily_avg_bpm": 67.0,
+                            "min_bpm": 50.0,
+                            "max_bpm": 120.0
+                        }
+                    },
+                    "sleep": {
+                        "status": "ok",
+                        "requested_days": 3,
+                        "observed_days": 2,
+                        "missing_days": 1,
+                        "error": null,
+                        "summary": {
+                            "sessions": 3,
+                            "total_minutes_asleep": 475,
+                            "avg_minutes_asleep": 237.5
+                        }
+                    }
+                },
+                "days": [
+                    {
+                        "date": "2026-10-08",
+                        "complete": true,
+                        "steps": 6000,
+                        "activity": {
+                            "distance_meters": 4200.0,
+                            "active_calories_kcal": 250.5,
+                            "total_calories_kcal": 1900.0
+                        },
+                        "heart_rate": {
+                            "avg_bpm": 64.0,
+                            "min_bpm": 50.0,
+                            "max_bpm": 112.0
+                        },
+                        "sleep": {
+                            "sessions": 2,
+                            "minutes_asleep": 475,
+                            "minutes_in_sleep_period": 510,
+                            "minutes_awake": 35
+                        }
+                    },
+                    {
+                        "date": "2026-10-09",
+                        "complete": true,
+                        "steps": null,
+                        "activity": null,
+                        "heart_rate": null,
+                        "sleep": null
+                    },
+                    {
+                        "date": "2026-10-10",
+                        "complete": false,
+                        "steps": 0,
+                        "activity": {
+                            "distance_meters": 0.0,
+                            "active_calories_kcal": null,
+                            "total_calories_kcal": 0.0
+                        },
+                        "heart_rate": {
+                            "avg_bpm": 70.0,
+                            "min_bpm": null,
+                            "max_bpm": 120.0
+                        },
+                        "sleep": {
+                            "sessions": 1,
+                            "minutes_asleep": 0,
+                            "minutes_in_sleep_period": 15,
+                            "minutes_awake": 15
+                        }
+                    }
+                ]
+            })
+        );
+
+        let partial = build_summary(
+            today,
+            today,
+            today,
+            vec![
+                SummaryMetric::Steps,
+                SummaryMetric::HeartRate,
+                SummaryMetric::Sleep,
+            ],
+            SummaryInputs {
+                steps: Some(MetricOutcome::Ok(vec![])),
+                activity: None,
+                heart_rate: Some(MetricOutcome::PermissionDenied("PERMISSION_DENIED".into())),
+                sleep: Some(MetricOutcome::Error("TEMPORARY_FAILURE".into())),
+            },
+        )?;
+        assert_eq!(
+            serde_json::to_value(&partial)?,
+            json!({
+                "source": "google-health",
+                "source_family": "all-sources",
+                "start_date": "2026-10-10",
+                "end_date": "2026-10-10",
+                "requested_days": 1,
+                "requested_metrics": ["steps", "heart_rate", "sleep"],
+                "metrics": {
+                    "steps": {
+                        "status": "ok",
+                        "requested_days": 1,
+                        "observed_days": 0,
+                        "missing_days": 1,
+                        "error": null,
+                        "summary": null
+                    },
+                    "heart_rate": {
+                        "status": "permission_denied",
+                        "requested_days": 1,
+                        "observed_days": null,
+                        "missing_days": null,
+                        "error": "PERMISSION_DENIED",
+                        "summary": null
+                    },
+                    "sleep": {
+                        "status": "error",
+                        "requested_days": 1,
+                        "observed_days": null,
+                        "missing_days": null,
+                        "error": "TEMPORARY_FAILURE",
+                        "summary": null
+                    }
+                },
+                "days": [
+                    {
+                        "date": "2026-10-10",
+                        "complete": false,
+                        "steps": null,
+                        "activity": null,
+                        "heart_rate": null,
+                        "sleep": null
+                    }
+                ]
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn align_inputs_accepts_60_days_and_dedups_sleep_across_period_boundary() -> Result<()> {
+        let start = d(2026, 8, 16);
+        let end = d(2026, 10, 15);
+        // 60 days exclusive; boundary is 2026-09-15 (day index 30).
+        // Primary wakes 2026-09-15 00:10+08:00; overlapping secondary wakes on 2026-09-14 and must be dropped.
+        let records = parse_sleep(json!([
+            {"sleep":{"interval":{"startTime":"2026-09-14T15:00:00Z","endTime":"2026-09-14T15:55:00Z","endUtcOffset":"28800s"},
+             "summary":{"minutesAsleep":"50"},
+             "metadata":{"mainSleep":false}}},
+            {"sleep":{"interval":{"startTime":"2026-09-14T15:00:00Z","endTime":"2026-09-14T16:10:00Z","endUtcOffset":"28800s"},
+             "summary":{"minutesAsleep":"65"},
+             "metadata":{"mainSleep":true}}}
+        ]));
+        let aligned = align_inputs(
+            start,
+            end,
+            SummaryInputs {
+                sleep: Some(MetricOutcome::Ok(records)),
+                ..Default::default()
+            },
+        );
+        let MetricOutcome::Ok(days) = aligned.sleep.unwrap() else {
+            panic!("expected ok sleep alignment");
+        };
+        assert_eq!(days.len(), 60);
+        assert!(days[29].is_none());
+        assert_eq!(days[30].as_ref().unwrap().minutes_asleep, Some(65));
+        assert_eq!(days[30].as_ref().unwrap().sessions, 1);
         Ok(())
     }
 }
