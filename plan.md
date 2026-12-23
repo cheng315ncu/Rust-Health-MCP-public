@@ -4,7 +4,7 @@ Baseline: v0.4.1. Later versions are proposed milestones, not published releases
 
 ## Phase 1 closeout — reliability and delivery (v0.4.1, P0)
 
-- [ ] Run the [verification matrix](docs/data-availability.md) on each supported account configuration before claiming device coverage. Resolve any authorization or API failures and rerun affected cases. Compare completed days against the phone after both sync steps, including overnight sleep, naps, overlapping sources, units and time-zone boundaries. Keep personal results out of the repository.
+- [ ] **Pending verification:** Run the [verification matrix](docs/data-availability.md) on each supported account configuration before claiming device coverage. Resolve any authorization or API failures and rerun affected cases. Compare completed days against the phone after both sync steps, including overnight sleep, naps, overlapping sources, units and time-zone boundaries. Keep personal results out of the repository. (The comparison against the phone and watch has not been confirmed yet.)
 - [x] Add synthetic regression tests for transport timeouts, interrupted responses, recovery after peer disconnects and exhausted 5xx retries. Preserve bounded retry and one refresh/replay on 401.
 - Release checklist: run the GitHub release workflow manually and inspect all three downloads. Verify SHA-256 before extraction. Test the universal binary on Apple Silicon as well as Intel; checking both slices is not an execution test on both architectures.
 - Release checklist: review the patch through a PR. Update the package and lockfile together, wait for green main CI, then tag the reviewed commit. Check the published assets and repeat the offline smoke test from a fresh directory.
