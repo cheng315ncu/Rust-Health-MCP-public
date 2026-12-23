@@ -62,10 +62,17 @@ pub(super) async fn run() -> Result<()> {
     Ok(())
 }
 
+fn sha256_hex(data: &[u8]) -> String {
+    Sha256::digest(data)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 fn install(exe: &Path, name: &str, archive: &[u8], checksum: &str, latest: &Version) -> Result<()> {
-    let digest = Sha256::digest(archive);
+    let digest = sha256_hex(archive);
     ensure!(
-        checksum.trim_end() == format!("{digest:x}  {name}"),
+        checksum.trim_end() == format!("{digest}  {name}"),
         "invalid SHA-256 checksum for {name}"
     );
 
@@ -111,6 +118,14 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn sha256_hex_matches_known_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
     fn upgrade_is_standalone() {
         assert!(
             crate::Cli::try_parse_from(["health-mcp", "--upgrade"])
@@ -137,7 +152,7 @@ mod tests {
             .status()?
             .success());
         let archive = fs::read(dir.join(name))?;
-        let checksum = format!("{:x}  {name}\n", Sha256::digest(&archive));
+        let checksum = format!("{}  {name}\n", sha256_hex(&archive));
         let version = Version::new(1, 2, 3);
         assert!(install(&exe, name, b"corrupt", &checksum, &version).is_err());
         assert!(install(&exe, name, &archive, &checksum, &Version::new(1, 2, 4)).is_err());
