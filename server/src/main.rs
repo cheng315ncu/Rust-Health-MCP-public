@@ -2,6 +2,7 @@ mod google_auth;
 mod google_health;
 mod mcp;
 mod summary;
+mod trends;
 mod upgrade;
 
 use std::{env, process::ExitCode};

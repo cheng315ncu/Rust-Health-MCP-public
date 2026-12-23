@@ -1505,3 +1505,77 @@ async fn health_summary_bounds_concurrency_and_matches_individual_tools_on_seven
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn health_trends_fetches_once_handles_partial_grants_and_isolates_errors() -> Result<()> {
+    let temporary = Temporary::new();
+    // Case 1: full grants, window_days=30 fetches each metric once over 60 combined days.
+    let mut full_creds = credentials(false);
+    full_creds.token.as_mut().unwrap().scopes = SCOPES.iter().map(|s| (*s).to_owned()).collect();
+    let mock = Mock::start_with(|uri, _, _| {
+        if uri.contains("/sleep/dataPoints:reconcile") {
+            (StatusCode::OK, json!({"dataPoints":[]}))
+        } else {
+            (StatusCode::OK, json!({"rollupDataPoints":[]}))
+        }
+    })
+    .await;
+    let client = test_client(&temporary, &full_creds, &mock.base)?;
+    let (trends, requests) = client
+        .health_trends(30, None, &crate::summary::SummaryMetric::ALL)
+        .await?;
+    // 1 steps + (1 distance + 1 active + 5 total) activity + 5 HR + 1 sleep = 14 requests.
+    assert_eq!(requests, 14);
+    assert_eq!(mock.replies.calls.lock().unwrap().len(), 14);
+    assert_eq!(
+        trends.previous_period.start_date,
+        NaiveDate::from_ymd_opt(2026, 10, 18).unwrap()
+    );
+    assert_eq!(
+        trends.current_period.end_date,
+        NaiveDate::from_ymd_opt(2026, 12, 16).unwrap()
+    );
+
+    // Case 2: partial grants skip missing scopes and a failed metric leaves others intact.
+    let partial_creds = credentials(false);
+    let fail_mock = Mock::start_with(|uri, _, _| {
+        if uri.contains("/steps/") {
+            (
+                StatusCode::OK,
+                json!({"rollupDataPoints":[
+                    {"civilStartTime":{"date":{"year":2026,"month":12,"day":16}},
+                     "civilEndTime":{"date":{"year":2026,"month":12,"day":17}},
+                     "steps":{"countSum":"3000"}}
+                ]}),
+            )
+        } else if uri.contains("/total-calories/") {
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"error":{"message":"SECRET"}}),
+            )
+        } else {
+            (StatusCode::OK, json!({"rollupDataPoints":[]}))
+        }
+    })
+    .await;
+    let partial_client = test_client(&temporary, &partial_creds, &fail_mock.base)?;
+    let (partial, partial_reqs) = partial_client
+        .health_trends(7, None, &crate::summary::SummaryMetric::ALL)
+        .await?;
+    // Only steps (1) + activity (3) are queried; HR and sleep scopes are absent.
+    assert_eq!(partial_reqs, 4);
+    let v = json!(partial);
+    assert_eq!(v["metrics"]["steps"]["status"], "ok");
+    assert_eq!(
+        v["metrics"]["steps"]["series"]["steps"]["days"][6]["value"],
+        3000.0
+    );
+    assert_eq!(v["metrics"]["activity"]["status"], "error");
+    assert!(v["metrics"]["activity"]["series"].is_null());
+    assert!(!v.to_string().contains("SECRET"));
+    assert_eq!(v["metrics"]["heart_rate"]["status"], "permission_denied");
+    assert!(v["metrics"]["heart_rate"]["series"].is_null());
+    assert_eq!(v["metrics"]["sleep"]["status"], "permission_denied");
+    assert!(v["metrics"]["sleep"]["series"].is_null());
+    Ok(())
+}

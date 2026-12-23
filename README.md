@@ -8,6 +8,7 @@ server/            Rust crate: health-mcp CLI and MCP server
   src/upgrade.rs     Verified release upgrades
   src/mcp.rs         MCP tool definitions and input validation
   src/summary.rs     Pure daily health summary alignment and statistics
+  src/trends.rs      Pure trend period comparison, coverage, and rounding
   src/google_auth.rs OAuth, credential store, tool data assembly
   src/google_health.rs, src/google_health/data.rs
                      Google Health HTTP client and response mapping
@@ -84,23 +85,26 @@ The server reads Google Health live and caches no health measurements. OAuth cre
 | `body` | `metric` (`weight` \| `height` \| `body_fat`), `start_date`, `end_date`, `page_token?`, `reconciled?` | Body measurements (`weight_kg`, `height_cm`, or `body_fat_percent`) by local date |
 | `heart_rate` | `start_time`, `end_time`, `page_token?`, `reconciled?` | Timestamped bpm samples; pass an exercise interval to fetch workout HR |
 | `health_summary` | `start_date`, `end_date`, `metrics?` (`steps`, `activity`, `heart_rate`, `sleep`) | Multi-metric daily overview (<= 31 days) with per-metric status, coverage, and period stats |
+| `health_trends` | `window_days` (`7` \| `14` \| `30`), `end_date?`, `metrics?` | Adjacent completed-day period comparison with per-series stats, changes, and 7-day rolling means |
 | `status` | none | Sanitized cached connection state, per-scope grant flags, and refresh token age warning |
 
 Example calls:
 
 ```json
 {"name":"health_summary","arguments":{"start_date":"2026-10-09","end_date":"2026-10-15"}}
+{"name":"health_trends","arguments":{"window_days":7,"end_date":"2026-10-14","metrics":["steps"]}}
 {"name":"sleep","arguments":{"start_date":"2026-10-09","end_date":"2026-10-15"}}
 {"name":"heart_rate","arguments":{"start_time":"2026-10-09T14:00:00+08:00","end_time":"2026-10-09T15:00:00+08:00"}}
 ```
 
 ## Data Contract
 
-All ten tools advertise an `outputSchema`. Successful calls return the same JSON object in `structuredContent` and as a text block for clients that read `content`.
+All eleven tools advertise an `outputSchema`. Successful calls return the same JSON object in `structuredContent` and as a text block for clients that read `content`.
 
-- **Date & time bounds:** Single-metric date tools take inclusive `YYYY-MM-DD`, at most **92 days**, ending no later than today. `health_summary` takes inclusive local `YYYY-MM-DD`, at most **31 days**, ending no later than today. `heart_rate` takes a closed-open `[start_time, end_time)` RFC3339 interval with explicit offsets, at most **14 days**, ending no later than now.
+- **Date & time bounds:** Single-metric date tools take inclusive `YYYY-MM-DD`, at most **92 days**, ending no later than today. `health_summary` takes inclusive local `YYYY-MM-DD`, at most **31 days**, ending no later than today. `health_trends` takes `window_days` (`7`, `14`, or `30`) and optional `end_date` defaulting to yesterday (today and future dates are rejected). `heart_rate` takes a closed-open `[start_time, end_time)` RFC3339 interval with explicit offsets, at most **14 days**, ending no later than now.
 - **Missing vs zero:** Missing daily measurements stay `null`; recorded zeros stay `0`. Today has `complete: false` independently of whether observations exist.
 - **Summary coverage** — `health_summary` defaults to steps, activity, heart rate and sleep. It queries only the selected metrics, with at most four simultaneous upstream requests per call. Each metric has a 180-second deadline and reports its own status (`ok`, `permission_denied` or `error`). A timeout or a failed or truncated page discards only that metric’s results. Its observed and missing day counts are then `null`.
+- **Trends** — `health_trends` fetches each requested metric once over the combined 14-, 28-, or 60-day range, reusing the same alignment, concurrency limit, 180-second deadline, scopes, and sleep page cap. Each series reports `mean`/`median` only when at least half the window is observed, compares means (never totals), sets `percent_change` to `null` when the previous mean is zero or missing, and emits `series: null` when `status` is not `ok`.
 - **Sleep totals** — Reconciled sessions count toward their local wake date. If any session lacks a measurement, that day’s total for the measurement is `null`. The session count and other measurements remain available. Period sleep totals and averages use days with known minutes asleep. `daily_spo2` remains separate because Google Health groups oxygen saturation by UTC wake date.
 - **Units & semantics:** Active calories are included in total calories (never add them). Exercise summaries keep wire units (`distance_millimeters`, `calories_kcal`); `active_duration` is a protobuf duration string (e.g. `"123.5s"`). `body` projects `weight_kg`, `height_cm`, and `body_fat_percent` (notes omitted). SpO₂ `lower_bound_percent`/`upper_bound_percent` are API confidence bounds, not min/max readings; days without a record are omitted.
 - **Pagination & windows:** `sleep`, `exercise`, `daily_spo2`, and `body` return up to **25** records per page; `heart_rate` returns up to **1000**. When `has_more` is `true`, pass `next_page_token` as `page_token` with the same range. Empty pages mean no records, not zero values. Daily rollups use 90-day windows (14 days for `total-calories` and `daily_heart_rate`), with a 180s deadline and bounded concurrency.
@@ -110,9 +114,9 @@ All ten tools advertise an `outputSchema`. Successful calls return the same JSON
 
 `google auth` uses PKCE (S256), `access_type=offline`, and a one-time loopback callback in the system browser, requesting three read-only scopes:
 
-- `googlehealth.activity_and_fitness.readonly` — `daily`, `daily_activity`, `exercise`, `health_summary` (`steps`, `activity`)
-- `googlehealth.sleep.readonly` — `sleep`, `health_summary` (`sleep`)
-- `googlehealth.health_metrics_and_measurements.readonly` — `heart_rate`, `daily_heart_rate`, `daily_spo2`, `body`, `health_summary` (`heart_rate`)
+- `googlehealth.activity_and_fitness.readonly` — `daily`, `daily_activity`, `exercise`, `health_summary` (`steps`, `activity`), `health_trends` (`steps`, `activity`)
+- `googlehealth.sleep.readonly` — `sleep`, `health_summary` (`sleep`), `health_trends` (`sleep`)
+- `googlehealth.health_metrics_and_measurements.readonly` — `heart_rate`, `daily_heart_rate`, `daily_spo2`, `body`, `health_summary` (`heart_rate`), `health_trends` (`heart_rate`)
 
 `status` reports `activity_scope_granted`, `sleep_scope_granted`, `health_metrics_scope_granted`, `refresh_token_age_days`, and `reauth_recommended` (`true` when age >= 6 days; this warns about the 7-day refresh-token expiry of OAuth clients in Testing mode, so ignore it for a Production client). Missing scopes require `google auth --reconsent`; expired or revoked tokens always return an error, never empty data. Use `google disconnect` to disable local access and revoke tokens.
 

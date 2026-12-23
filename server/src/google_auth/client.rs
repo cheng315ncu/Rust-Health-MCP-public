@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     google_health::data::{Activity, DayHeartRate, Record, RecordPage, Sleep},
     summary::{self, HealthSummary, MetricOutcome, SummaryInputs, SummaryMetric},
+    trends::{self, HealthTrends},
 };
 use std::{
     collections::HashSet,
@@ -482,19 +483,15 @@ impl GoogleClient {
         bail!(ApiError::InvalidResponse)
     }
 
-    /// Multi-metric daily summary across requested metrics with shared bounded concurrency.
-    pub(crate) async fn health_summary(
+    async fn fetch_metric_inputs(
         &self,
         start: NaiveDate,
-        last: NaiveDate,
+        end: NaiveDate,
         metrics: &[SummaryMetric],
-    ) -> Result<(HealthSummary, usize)> {
-        let today = self.now().date_naive();
-        let end = summary::summary_range_end(start, last, today)?;
+    ) -> Result<(SummaryInputs, usize)> {
         let (token, scopes) = self.token_and_scopes().await?;
         let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS));
         let requests = Arc::new(AtomicUsize::new(0));
-
         let budget = Duration::from_secs(180);
         let (steps, activity, heart_rate, sleep) = tokio::join!(
             run_summary_metric(metrics, SummaryMetric::Steps, &scopes, budget, || {
@@ -534,14 +531,51 @@ impl GoogleClient {
                 )
             }),
         );
-        let inputs = SummaryInputs {
-            steps,
-            activity,
-            heart_rate,
-            sleep,
-        };
+        Ok((
+            SummaryInputs {
+                steps,
+                activity,
+                heart_rate,
+                sleep,
+            },
+            requests.load(Ordering::Relaxed),
+        ))
+    }
+
+    /// Multi-metric daily summary across requested metrics with shared bounded concurrency.
+    pub(crate) async fn health_summary(
+        &self,
+        start: NaiveDate,
+        last: NaiveDate,
+        metrics: &[SummaryMetric],
+    ) -> Result<(HealthSummary, usize)> {
+        let today = self.now().date_naive();
+        let end = summary::summary_range_end(start, last, today)?;
+        let (inputs, requests) = self.fetch_metric_inputs(start, end, metrics).await?;
         let summary = summary::build_summary(start, last, today, metrics.to_vec(), inputs)?;
-        Ok((summary, requests.load(Ordering::Relaxed)))
+        Ok((summary, requests))
+    }
+
+    /// Compares two adjacent completed-day periods, fetching each requested metric once.
+    pub(crate) async fn health_trends(
+        &self,
+        window_days: i64,
+        end_date: Option<NaiveDate>,
+        metrics: &[SummaryMetric],
+    ) -> Result<(HealthTrends, usize)> {
+        let today = self.now().date_naive();
+        let range = trends::resolve_range(window_days, end_date, today)?;
+        let (inputs, requests) = self
+            .fetch_metric_inputs(
+                range.previous_period.start_date,
+                range.end_exclusive,
+                metrics,
+            )
+            .await?;
+        Ok((
+            trends::build_trends(range, metrics.to_vec(), inputs),
+            requests,
+        ))
     }
 
     pub(crate) async fn records<T: Record>(
